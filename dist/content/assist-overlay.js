@@ -1,4 +1,4 @@
-/* global chrome, window, document, globalThis, Node, InputEvent, Event, DataTransfer, ClipboardEvent */
+/* global chrome, window, document, location, navigator, InputEvent, DataTransfer, ClipboardEvent */
 // Aither at the caret -- the in-page pop-up (AitherConnect content script, plain JS, no imports).
 //
 // Injected ON DEMAND by the service worker (chrome.scripting.executeScript, activeTab) when the
@@ -445,6 +445,8 @@
 
   function build(anchor) {
     const host = document.createElement('div')
+    host.id = 'awc-assist-host'
+    host.setAttribute('data-awc-assist', '1')
     host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;left:0;top:0;'
     const root = host.attachShadow({ mode: 'closed' })
     const style = document.createElement('style')

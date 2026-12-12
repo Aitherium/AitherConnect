@@ -14,7 +14,7 @@
   'use strict'
 
   const OS_ORIGIN = 'https://aitherium.com'
-  const OS_URL = OS_ORIGIN + '/?mode=overlay'
+  const OS_URL = OS_ORIGIN + '/os/?mode=overlay'
   const EDGES = ['bottom', 'top', 'left', 'right']
   /**
    * aither-host/1 (aither-host-protocol.json beside this file, the same bytes as Veil's
@@ -49,13 +49,13 @@
 
   /**
    * The page this bridge must NOT run on: 'os' = aitherium.com itself (framing the OS
-   * over the OS is a recursive shell), 'social' = x/twitter/linkedin (those surfaces
-   * keep their own in-page driver). null = fine.
+   * over the OS is a recursive shell), 'social' = x/twitter/linkedin/discord (those
+   * surfaces keep their own in-page driver or virtualized React DOM). null = fine.
    */
   function guardedHost(hostname) {
     const h = String(hostname || '').toLowerCase()
     if (/^(www\.)?aitherium\.com$/.test(h)) return 'os'
-    if (/(^|\.)(x\.com|twitter\.com|linkedin\.com)$/.test(h.replace(/^www\./, ''))) return 'social'
+    if (/(^|\.)(x\.com|twitter\.com|linkedin\.com|discord\.com|discordapp\.com)$/.test(h.replace(/^www\./, ''))) return 'social'
     return null
   }
 

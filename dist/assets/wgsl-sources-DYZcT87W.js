@@ -142,7 +142,7 @@ fn main() {
 
   for (var j : u32 = 0u; j < dv; j = j + 1u) { out[j] = o[j]; }
 }
-`,t=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,r=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -192,7 +192,7 @@ fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
   g_out[idx]    = exp(a);            // (0,1]
   beta_out[idx] = 1.0 / (1.0 + exp(-beta_raw[idx]));
 }
-`,r=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,t=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -555,7 +555,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
     out[base + i] = v;
   }
 }
-`,d=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,u=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 //
 // The four ops the Flux2 MMDiT needs that the LLM kernels do not provide. Every one of
@@ -1208,7 +1208,221 @@ fn main(@builtin(workgroup_id) wg : vec3<u32>, @builtin(local_invocation_id) lid
     }
   }
 }
-`,u=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,d=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL for awzeal TYPE_LB2_BIN (ggml type 150), pass 1 of 2 — the browser twin of
+// k_lb2_pass1 in awzeal_lb2.cu. No SamsungLabs/LittleBit code or paper listing content used.
+//
+//   y = h ⊙ (U_b @ (l ⊙ (V_b^T @ (g ⊙ x))))      U_b ∈ {-1,+1}^{n_out × r}, V_b ∈ {-1,+1}^{n_in × r}
+//
+// PASS 1:  z[p, j] = l[j] · Σ_i sign(Vt[j, i]) · g[i] · x[i]        for j in [0, r)
+// (pass 2 is lb2_bin_pass2.wgsl.)
+//
+// RECORD (lb2_export.py; one per matrix, one per expert for fused expert tensors), little-endian,
+// every section 16 B aligned so every offset below is a whole number of u32 words:
+//   h fp16[n_out] @off_h, g fp16[n_in] @off_g, l fp16[r] @off_l,
+//   Vt u32[r][n_in/32] @off_vt, U u32[n_out][r/32] @off_u;  bit b of word w of a row = element 32w+b,
+//   1 → +1, 0 → -1.  The 64 B header is NOT read here: the caller parses it once on the host
+//   (lb2.ts parseLb2Header) and passes the offsets in the uniform, so no per-thread header fetch.
+//
+// BATCH / MoE ROWS: batch row p uses record ids[p] (all-zero ids = one dense record) and input row
+// x[(p / x_div) * x_stride], exactly the CUDA contract, so a caller passes the top-k expert ids
+// with x_div = top_k to share one input row per token.
+//
+// MAPPING: one workgroup = 8 latent rows j (one per 32-lane "warp") × batch row p = workgroup_id.y.
+// WGSL has no portable shuffle, so lane L of warp W owns element 32w+L of every word and the 32
+// lane partials are tree-reduced through workgroup memory. g ⊙ x is staged in 2048-element chunks
+// (8 KiB) because the default WebGPU workgroup-storage limit is 16 KiB and n_in reaches 9216.
+// Summation order is FIXED (per lane: words ascending; then the 32→1 tree), so results are
+// deterministic run to run.
+//
+// Dispatch: (ceil(r / 8), nb, 1). All barriers are in uniform control flow; out-of-range warps
+// only skip their accumulation.
+
+const WARPS : u32 = 8u;
+const WG    : u32 = 256u;
+const CHUNK : u32 = 2048u;      // elements of g ⊙ x staged per pass (multiple of 32)
+
+struct P {
+  n_out : u32, n_in : u32, r : u32, rec_words : u32,   // rec_words = rec_bytes / 4
+  off_h : u32, off_g : u32, off_l : u32, off_vt : u32, // BYTE offsets inside a record
+  off_u : u32, x_stride : u32, x_div : u32, nb : u32,
+  y_stride : u32, _p0 : u32, _p1 : u32, _p2 : u32,
+};
+
+@group(0) @binding(0) var<storage, read>       rec : array<u32>;   // records back to back
+@group(0) @binding(1) var<storage, read>       ids : array<u32>;   // [nb] record id per batch row
+@group(0) @binding(2) var<storage, read>       x   : array<f32>;   // input rows
+@group(0) @binding(3) var<storage, read_write> z   : array<f32>;   // [nb, r] latent
+@group(0) @binding(4) var<uniform>             p   : P;
+
+var<workgroup> s_v   : array<f32, 2048>;
+var<workgroup> s_red : array<f32, 256>;
+
+fn half_at(word_base : u32, e : u32) -> f32 {
+  let w = rec[word_base + (e >> 1u)];
+  let h = unpack2x16float(w);
+  return select(h.x, h.y, (e & 1u) == 1u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(workgroup_id) wid : vec3<u32>) {
+  let t = lid.x;
+  let lane = t & 31u;
+  let warp = t >> 5u;
+  let row_p = wid.y;
+  if (row_p >= p.nb) { return; }                       // uniform
+  let j = wid.x * WARPS + warp;
+  let in_range = j < p.r;
+  let base = ids[row_p] * p.rec_words;
+  let xrow = (row_p / p.x_div) * p.x_stride;
+  let g_w = base + (p.off_g >> 2u);
+  let nw = p.n_in >> 5u;
+  let vt_w = base + (p.off_vt >> 2u) + j * nw;         // only dereferenced when in_range
+
+  var acc : f32 = 0.0;
+  var c0 : u32 = 0u;
+  loop {
+    if (c0 >= p.n_in) { break; }
+    let cn = min(CHUNK, p.n_in - c0);
+    for (var i : u32 = t; i < cn; i = i + WG) {
+      let e = c0 + i;
+      s_v[i] = half_at(g_w, e) * x[xrow + e];
+    }
+    workgroupBarrier();
+    if (in_range) {
+      let w0 = c0 >> 5u;
+      let wc = cn >> 5u;
+      for (var w : u32 = 0u; w < wc; w = w + 1u) {
+        let word = rec[vt_w + w0 + w];
+        let v = s_v[(w << 5u) + lane];
+        acc = acc + select(-v, v, ((word >> lane) & 1u) == 1u);
+      }
+    }
+    workgroupBarrier();
+    c0 = c0 + CHUNK;
+  }
+
+  s_red[t] = acc;
+  workgroupBarrier();
+  var stride : u32 = 16u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lane < stride) { s_red[t] = s_red[t] + s_red[t + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lane == 0u && in_range) {
+    z[row_p * p.r + j] = s_red[t] * half_at(base + (p.off_l >> 2u), j);
+  }
+}
+`,c=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL for awzeal TYPE_LB2_BIN (ggml type 150), pass 2 of 2 — the browser twin of
+// k_lb2_pass2 in awzeal_lb2.cu. No SamsungLabs/LittleBit code or paper listing content used.
+//
+//   y = h ⊙ (U_b @ (l ⊙ (V_b^T @ (g ⊙ x))))      U_b ∈ {-1,+1}^{n_out × r}, V_b ∈ {-1,+1}^{n_in × r}
+//
+// PASS 2:  y[p, o] = h[o] · Σ_j sign(U[o, j]) · z[p, j]            for o in [0, n_out)
+// (z comes from lb2_bin_pass1.wgsl; the two passes share one uniform layout so one host struct drives both.)
+//
+// RECORD (lb2_export.py; one per matrix, one per expert for fused expert tensors), little-endian,
+// every section 16 B aligned so every offset below is a whole number of u32 words:
+//   h fp16[n_out] @off_h, g fp16[n_in] @off_g, l fp16[r] @off_l,
+//   Vt u32[r][n_in/32] @off_vt, U u32[n_out][r/32] @off_u;  bit b of word w of a row = element 32w+b,
+//   1 → +1, 0 → -1.  The 64 B header is NOT read here: the caller parses it once on the host
+//   (lb2.ts parseLb2Header) and passes the offsets in the uniform, so no per-thread header fetch.
+//
+// BATCH / MoE ROWS: batch row p uses record ids[p] (all-zero ids = one dense record) and input row
+// x[(p / x_div) * x_stride], exactly the CUDA contract, so a caller passes the top-k expert ids
+// with x_div = top_k to share one input row per token.
+//
+// MAPPING: one workgroup = 8 output rows o (one per 32-lane "warp") × batch row p = workgroup_id.y.
+// WGSL has no portable shuffle, so lane L of warp W owns element 32w+L of every word and the 32
+// lane partials are tree-reduced through workgroup memory. z is staged in 2048-element chunks
+// (8 KiB) because the default WebGPU workgroup-storage limit is 16 KiB and r can exceed 1024.
+// Summation order is FIXED (per lane: words ascending; then the 32→1 tree), so results are
+// deterministic run to run.
+//
+// Dispatch: (ceil(n_out / 8), nb, 1). All barriers are in uniform control flow; out-of-range warps
+// only skip their accumulation.
+
+const WARPS : u32 = 8u;
+const WG    : u32 = 256u;
+const CHUNK : u32 = 2048u;      // latent elements of z staged per pass (multiple of 32)
+
+struct P {
+  n_out : u32, n_in : u32, r : u32, rec_words : u32,   // rec_words = rec_bytes / 4
+  off_h : u32, off_g : u32, off_l : u32, off_vt : u32, // BYTE offsets inside a record
+  off_u : u32, x_stride : u32, x_div : u32, nb : u32,
+  y_stride : u32, _p0 : u32, _p1 : u32, _p2 : u32,
+};
+
+@group(0) @binding(0) var<storage, read>       rec : array<u32>;   // records back to back
+@group(0) @binding(1) var<storage, read>       ids : array<u32>;   // [nb] record id per batch row
+@group(0) @binding(2) var<storage, read>       z   : array<f32>;   // [nb, r] latent from pass 1
+@group(0) @binding(3) var<storage, read_write> y   : array<f32>;   // [nb, y_stride]
+@group(0) @binding(4) var<uniform>             p   : P;
+
+var<workgroup> s_v   : array<f32, 2048>;
+var<workgroup> s_red : array<f32, 256>;
+
+fn half_at(word_base : u32, e : u32) -> f32 {
+  let w = rec[word_base + (e >> 1u)];
+  let h = unpack2x16float(w);
+  return select(h.x, h.y, (e & 1u) == 1u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(workgroup_id) wid : vec3<u32>) {
+  let t = lid.x;
+  let lane = t & 31u;
+  let warp = t >> 5u;
+  let row_p = wid.y;
+  if (row_p >= p.nb) { return; }                       // uniform
+  let o = wid.x * WARPS + warp;
+  let in_range = o < p.n_out;
+  let base = ids[row_p] * p.rec_words;
+  let nw = p.r >> 5u;
+  let u_w = base + (p.off_u >> 2u) + o * nw;           // only dereferenced when in_range
+  let zrow = row_p * p.r;
+
+  var acc : f32 = 0.0;
+  var c0 : u32 = 0u;
+  loop {
+    if (c0 >= p.r) { break; }
+    let cn = min(CHUNK, p.r - c0);
+    for (var i : u32 = t; i < cn; i = i + WG) { s_v[i] = z[zrow + c0 + i]; }
+    workgroupBarrier();
+    if (in_range) {
+      let w0 = c0 >> 5u;
+      let wc = cn >> 5u;
+      for (var w : u32 = 0u; w < wc; w = w + 1u) {
+        let word = rec[u_w + w0 + w];
+        let v = s_v[(w << 5u) + lane];
+        acc = acc + select(-v, v, ((word >> lane) & 1u) == 1u);
+      }
+    }
+    workgroupBarrier();
+    c0 = c0 + CHUNK;
+  }
+
+  s_red[t] = acc;
+  workgroupBarrier();
+  var stride : u32 = 16u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lane < stride) { s_red[t] = s_red[t] + s_red[t + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lane == 0u && in_range) {
+    y[row_p * p.y_stride + o] = s_red[t] * half_at(base + (p.off_h >> 2u), o);
+  }
+}
+`,p=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -1326,7 +1540,260 @@ fn gather_main(@builtin(global_invocation_id) gid : vec3<u32>,
     i = i + stride;
   }
 }
-`,c=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,_=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// WGSL twin of k_ple_dilated_conv_add in awzeal_qwen4_gguf.cu, batched over tokens:
+// dilated causal depthwise conv (kernel K = qwen4exp.ple.conv_kernel = 4, dilation 3) over the
+// RMS-normed gated stream, SiLU, then the residual add
+//     res[t][c] += gated[t][c] + silu( sum_k w[c][k] * seq[t + k*dil][c] )
+// seq is [(K-1)*dil history rows ; n_tok rows] of C = G*E channels; current token t is seq row
+// t + (K-1)*dil, so tap k reads seq row t + k*dil (k = K-1 is the current token). The host seeds the
+// history rows from the previous call (9 rows, zeros at state reset == the engine's memset) and
+// copies the last 9 rows back afterwards. Weights are f32 [C][K] (BF16 widened on the host).
+// One thread per (t, c).
+
+struct P { C : u32, K : u32, dil : u32, n_tok : u32 };
+
+@group(0) @binding(0) var<storage, read>       seq   : array<f32>;   // [(K-1)*dil + n_tok][C]
+@group(0) @binding(1) var<storage, read>       w     : array<f32>;   // [C][K]
+@group(0) @binding(2) var<storage, read>       gated : array<f32>;   // [n_tok][C]
+@group(0) @binding(3) var<storage, read_write> res   : array<f32>;   // [n_tok][C]
+@group(0) @binding(4) var<uniform>             p     : P;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let idx = (wg_.x + wg_.y * nwg_.x) * 256u + lid_.x;
+  if (idx >= p.n_tok * p.C) { return; }
+  let t = idx / p.C;
+  let c = idx % p.C;
+  var y : f32 = 0.0;
+  for (var k : u32 = 0u; k < p.K; k = k + 1u) {
+    y = y + w[c * p.K + k] * seq[(t + k * p.dil) * p.C + c];
+  }
+  let conv_out = y / (1.0 + exp(-y));
+  res[idx] = res[idx] + gated[idx] + conv_out;
+}
+`,g=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// WGSL twin of k_ple_gate_value in awzeal_qwen4_gguf.cu (the engine's build_ple gate + gated_value).
+// Per (token t, stream s):
+//   sv   = dot(key_n[t][s], qry_n[t][s]) / sqrt(E)
+//   g    = sigmoid( sign(sv) * sqrt(max(|sv|, 1e-6)) )          (sign(0) = 0 -> g = 0.5)
+//   gated[t][s][i] = val[t][i] * g                               (val is shared by the G streams)
+// One workgroup per (t, s). The engine reduces the dot in double; here f32.
+
+struct P { E : u32, G : u32, n_tok : u32, _p0 : u32 };
+
+@group(0) @binding(0) var<storage, read>       key_n : array<f32>;   // [n_tok][G][E]
+@group(0) @binding(1) var<storage, read>       qry_n : array<f32>;   // [n_tok][G][E]
+@group(0) @binding(2) var<storage, read>       val   : array<f32>;   // [n_tok][E]
+@group(0) @binding(3) var<storage, read_write> gated : array<f32>;   // [n_tok][G][E]
+@group(0) @binding(4) var<uniform>             p     : P;
+
+const WG : u32 = 256u;
+var<workgroup> partial : array<f32, WG>;
+
+@compute @workgroup_size(WG)
+fn main(@builtin(workgroup_id) wg : vec3<u32>, @builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(num_workgroups) nwg : vec3<u32>) {
+  let row = wg.x + wg.y * nwg.x;          // = t * G + s
+  let live = row < p.n_tok * p.G;
+  let t = row / p.G;
+  let n = p.E;
+  let base = row * n;
+  var dot_ : f32 = 0.0;
+  if (live) {
+    var i : u32 = lid.x;
+    loop {
+      if (i >= n) { break; }
+      dot_ = dot_ + key_n[base + i] * qry_n[base + i];
+      i = i + WG;
+    }
+  }
+  partial[lid.x] = dot_;
+  workgroupBarrier();
+  var s : u32 = WG >> 1u;
+  loop {
+    if (s == 0u) { break; }
+    if (lid.x < s) { partial[lid.x] = partial[lid.x] + partial[lid.x + s]; }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  let sv  = partial[0] / sqrt(f32(n));
+  let mag = sqrt(max(abs(sv), 1e-6));
+  var sgn : f32 = 0.0;
+  if (sv > 0.0) { sgn = 1.0; } else if (sv < 0.0) { sgn = -1.0; }
+  let g = 1.0 / (1.0 + exp(-(sgn * mag)));
+  if (live) {
+    var o : u32 = lid.x;
+    loop {
+      if (o >= n) { break; }
+      gated[base + o] = val[t * n + o] * g;
+      o = o + WG;
+    }
+  }
+}
+`,h=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Dense f32 GEMV for the qwen4exp PLE projections (ple_key 2048->8192, ple_value 2048->2048), weights
+// pre-dequantised to f32 by q4_k_dequant.wgsl. Batched over tokens: y[t][m] = sum_k W[m][k] * x[t][k].
+// One workgroup per (output row m, token t); 64 lanes stride K, f32 tree reduce.
+
+struct P { M : u32, K : u32, x_stride : u32, y_stride : u32, n_tok : u32, _p0 : u32, _p1 : u32, _p2 : u32 };
+
+@group(0) @binding(0) var<storage, read>       w   : array<f32>;   // [M][K]
+@group(0) @binding(1) var<storage, read>       x   : array<f32>;   // [n_tok][x_stride]
+@group(0) @binding(2) var<storage, read_write> y   : array<f32>;   // [n_tok][y_stride]
+@group(0) @binding(3) var<uniform>             p   : P;
+
+const WG : u32 = 64u;
+var<workgroup> partial : array<f32, WG>;
+
+@compute @workgroup_size(WG)
+fn main(@builtin(workgroup_id) wg : vec3<u32>, @builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(num_workgroups) nwg : vec3<u32>) {
+  let flat = wg.x + wg.y * nwg.x;
+  let t = flat / p.M;
+  let m = flat % p.M;
+  let active_ = t < p.n_tok;
+  var acc : f32 = 0.0;
+  if (active_) {
+    let wb = m * p.K;
+    let xb = t * p.x_stride;
+    var k : u32 = lid.x;
+    loop {
+      if (k >= p.K) { break; }
+      acc = acc + w[wb + k] * x[xb + k];
+      k = k + WG;
+    }
+  }
+  partial[lid.x] = acc;
+  workgroupBarrier();
+  var s : u32 = WG >> 1u;
+  loop {
+    if (s == 0u) { break; }
+    if (lid.x < s) { partial[lid.x] = partial[lid.x] + partial[lid.x + s]; }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  if (active_ && lid.x == 0u) { y[t * p.y_stride + m] = partial[0]; }
+}
+`,f=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Grouped RMSNorm over [rows = n_tok * G][E] with a PER-GROUP weight (weight index = (row % G) * E + i).
+// WGSL twin of k_grouped_rmsnorm in awzeal_qwen4_gguf.cu (G = hyper-connection streams = 4, E = 2048):
+//   out[row][i] = x[row][i] * rsqrt(mean(x[row]^2) + eps) * w[(row % G)*E + i]
+// The engine accumulates the sum of squares in double; here f32 (E = 2048 => ~1e-7 relative).
+// out_row_off lets the caller write into the tail of a larger scratch (the PLE conv history buffer).
+// One workgroup per row.
+
+struct P { E : u32, G : u32, eps : f32, out_row_off : u32, n_rows : u32, _p0 : u32, _p1 : u32, _p2 : u32 };
+
+@group(0) @binding(0) var<storage, read>       x : array<f32>;   // [n_rows][E]
+@group(0) @binding(1) var<storage, read>       w : array<f32>;   // [G][E]
+@group(0) @binding(2) var<storage, read_write> y : array<f32>;   // [out_row_off + n_rows][E]
+@group(0) @binding(3) var<uniform>             p : P;
+
+const WG : u32 = 256u;
+var<workgroup> partial : array<f32, WG>;
+
+@compute @workgroup_size(WG)
+fn main(@builtin(workgroup_id) wg : vec3<u32>, @builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(num_workgroups) nwg : vec3<u32>) {
+  let row = wg.x + wg.y * nwg.x;
+  let live = row < p.n_rows;
+  let n = p.E;
+  let base = row * n;
+  var ss : f32 = 0.0;
+  if (live) {
+    var i : u32 = lid.x;
+    loop {
+      if (i >= n) { break; }
+      let v = x[base + i];
+      ss = ss + v * v;
+      i = i + WG;
+    }
+  }
+  partial[lid.x] = ss;
+  workgroupBarrier();
+  var s : u32 = WG >> 1u;
+  loop {
+    if (s == 0u) { break; }
+    if (lid.x < s) { partial[lid.x] = partial[lid.x] + partial[lid.x + s]; }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  let scale = inverseSqrt(partial[0] / f32(n) + p.eps);
+  if (live) {
+    let wbase = (row % p.G) * n;
+    let obase = (row + p.out_row_off) * n;
+    var o : u32 = lid.x;
+    loop {
+      if (o >= n) { break; }
+      y[obase + o] = x[base + o] * scale * w[wbase + o];
+      o = o + WG;
+    }
+  }
+}
+`,m=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL for the qwen4exp n-gram PLE table (per_layer_token_embd.weight, ggml Q5_0 = type 6).
+// WGSL twin of q4_gather_ple_q5_0 in awzeal_qwen4_gguf.cu (and ggml dequantize_row_q5_0).
+//
+//   block_q5_0 = { f16 d ; u8 qh[4] ; u8 qs[16] } = 22 bytes, 32 weights.
+//   y[j]      = d * (((qs[j] & 0x0F) | (((qh >> j)      & 1) << 4)) - 16)     j = 0..15
+//   y[j + 16] = d * (((qs[j] >>   4) | (((qh >> (j+16)) & 1) << 4)) - 16)
+//
+// One PLE row is 128 weights = 4 blocks = 88 bytes (= 22 u32, so ROWS are 4-byte aligned),
+// but a BLOCK is 22 bytes, i.e. blocks 1 and 3 of every row start on a 2-byte boundary. A u32
+// view of the block would therefore straddle words differently per block; this kernel never
+// assumes block alignment — every field is assembled from single-byte reads (byte_at).
+//
+// Input is the raw GGUF/.ple bytes of n_rows rows back to back (no repack). Output is
+// f32 [n_rows][128]; for a token's 16 hashed rows that is exactly the engine's contiguous
+// ple_emb[2048] (head h at [h*128, h*128+128)). The product d * int is exact in f32
+// (11-bit f16 mantissa x 5-bit integer), so the result is bit-identical to a float64 reference.
+// One thread per (row, block, j): writes outputs j and j+16 of that block.
+
+struct P { n_rows : u32, _p0 : u32, _p1 : u32, _p2 : u32 };
+
+@group(0) @binding(0) var<storage, read>       rows  : array<u32>;   // n_rows * 22 words
+@group(0) @binding(1) var<storage, read_write> out_f : array<f32>;   // n_rows * 128
+@group(0) @binding(2) var<uniform>             p     : P;
+
+const ROW_BYTES : u32 = 88u;
+const BLK_BYTES : u32 = 22u;
+
+fn byte_at(addr : u32) -> u32 {
+  return (rows[addr >> 2u] >> ((addr & 3u) * 8u)) & 0xffu;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  // flat index across a possibly-2D workgroup grid (see dispatch1D)
+  let idx = (wg_.x + wg_.y * nwg_.x) * 64u + lid_.x;
+  if (idx >= p.n_rows * 64u) { return; }
+  let row = idx >> 6u;
+  let blk = (idx >> 4u) & 3u;
+  let j   = idx & 15u;
+  let base = row * ROW_BYTES + blk * BLK_BYTES;
+  let d16 = byte_at(base) | (byte_at(base + 1u) << 8u);
+  let d   = unpack2x16float(d16).x;
+  let qh  = byte_at(base + 2u) | (byte_at(base + 3u) << 8u) | (byte_at(base + 4u) << 16u) | (byte_at(base + 5u) << 24u);
+  let q   = byte_at(base + 6u + j);
+  let xh0 = ((qh >> j) << 4u) & 0x10u;
+  let xh1 = (qh >> (j + 12u)) & 0x10u;
+  let x0  = i32((q & 0x0fu) | xh0) - 16;
+  let x1  = i32((q >> 4u) | xh1) - 16;
+  let o = row * 128u + blk * 32u + j;
+  out_f[o]       = f32(x0) * d;
+  out_f[o + 16u] = f32(x1) * d;
+}
+`,w=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -1417,7 +1884,204 @@ fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
     out_w[out_base + e] = f32(ptq1_trit(bb, e)) * d;
   }
 }
-`,p=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,b=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// WGSL twin of dot_row_ptq1_warp / k_gemv_ptq1 in awzeal_qwen4_gguf.cu — native PTQ1_0 (ggml type 143)
+// ternary GEMV with FLOAT activations.
+//
+//   y[p, row] = Σ_blocks d[row, b] · Σ_{e<128} trit(row, b, e) · x'[p, 128 b + e]
+//
+// x' is the ALREADY Hadamard-rotated activation: run fwht_512.wgsl first (block 512, the
+// \`prism.hadamard.block_size\` of Ternary-Bonsai-2 2B/4B and AitherBits-4B v2; bind a ones vector for
+// signs when the GGUF carries none). Splitting rotation from the dot is how the CUDA engine does it
+// (k_fwht_512 → k_gemv_ptq1), so this kernel's output is held to the CUDA/Python FP32 reference
+// directly. The Q8-activation twin ptq1_0_q8_0_gemv.wgsl is the throughput path; this one is the
+// exact-parity path (no activation quantisation), and the one a Python/CUDA oracle can be compared to
+// at 1e-5.
+//
+// BLOCK (28 B = 7 u32 words, 128 trits, scale LAST) — bit-exact with bonsai.c / awzeal_quant.py:
+//   bytes  0..15 : 5 trits/byte, element e = j + 16 n            (j = byte, n = 0..4 → elems   0..79)
+//   bytes 16..23 : 5 trits/byte, element e = 80 + j + 8 n        (j = byte-16         → elems  80..119)
+//   bytes 24..25 : 4 trits/byte, element e = 120 + j + 2 n       (j = byte-24, n=0..3 → elems 120..127)
+//   bytes 26..27 : f16 scale d (the high half of word 6)
+//   trit(byte, n) = ((((byte · 3^n) & 0xFF) · 3) >> 8) − 1  ∈ {-1, 0, +1}
+//
+// MAPPING: workgroup = 8 rows (one per 32-lane "warp"), batch row p = workgroup_id.y. Lane q < 26 owns
+// byte q of every block (the other 6 lanes idle through the block loop, as on CUDA); the 32 lane
+// partials are tree-reduced through workgroup memory. Per block: s = Σ_n fma(trit, x, s) with n
+// ascending, then acc = fma(d, s, acc) — the CUDA order; only the final 32→1 reduction differs
+// (shuffle-xor there, tree here), a rounding-order change at the 1e-7 level.
+//
+// Dispatch: (ceil(M / 8), n_batch, 1). K must be a multiple of 128 (the caller validates and THROWS).
+
+const WARPS : u32 = 8u;
+const WORDS_PER_BLOCK : u32 = 7u;     // 28 B
+
+struct Dims { M : u32, K : u32, x_stride : u32, y_stride : u32 };
+
+@group(0) @binding(0) var<storage, read>       weights : array<u32>;   // [M][K/128][7] words
+@group(0) @binding(1) var<storage, read>       x       : array<f32>;   // [n_batch][x_stride], rotated
+@group(0) @binding(2) var<storage, read_write> y       : array<f32>;   // [n_batch][y_stride]
+@group(0) @binding(3) var<uniform>             dims    : Dims;
+
+var<workgroup> s_red : array<f32, 256>;
+
+fn trit(b : u32, m : u32) -> f32 {
+  return f32(i32((((b * m) & 0xffu) * 3u) >> 8u) - 1);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(workgroup_id) wid : vec3<u32>) {
+  let t = lid.x;
+  let lane = t & 31u;
+  let warp = t >> 5u;
+  let row = wid.x * WARPS + warp;
+  let in_range = row < dims.M;
+  let nb = dims.K >> 7u;
+  let xb0 = wid.y * dims.x_stride;
+  let wrow = row * nb * WORDS_PER_BLOCK;
+
+  var acc : f32 = 0.0;
+  if (in_range) {
+    for (var b : u32 = 0u; b < nb; b = b + 1u) {
+      let wb = wrow + b * WORDS_PER_BLOCK;
+      let d = unpack2x16float(weights[wb + 6u]).y;          // bytes 26..27
+      let xb = xb0 + (b << 7u);
+      var s : f32 = 0.0;
+      if (lane < 26u) {
+        let bv = (weights[wb + (lane >> 2u)] >> ((lane & 3u) * 8u)) & 0xffu;
+        if (lane < 16u) {
+          s = fma(trit(bv,  1u), x[xb + lane +  0u], s);
+          s = fma(trit(bv,  3u), x[xb + lane + 16u], s);
+          s = fma(trit(bv,  9u), x[xb + lane + 32u], s);
+          s = fma(trit(bv, 27u), x[xb + lane + 48u], s);
+          s = fma(trit(bv, 81u), x[xb + lane + 64u], s);
+        } else if (lane < 24u) {
+          let j = lane - 16u;
+          s = fma(trit(bv,  1u), x[xb + 80u + j +  0u], s);
+          s = fma(trit(bv,  3u), x[xb + 80u + j +  8u], s);
+          s = fma(trit(bv,  9u), x[xb + 80u + j + 16u], s);
+          s = fma(trit(bv, 27u), x[xb + 80u + j + 24u], s);
+          s = fma(trit(bv, 81u), x[xb + 80u + j + 32u], s);
+        } else {
+          let j = lane - 24u;
+          s = fma(trit(bv,  1u), x[xb + 120u + j + 0u], s);
+          s = fma(trit(bv,  3u), x[xb + 120u + j + 2u], s);
+          s = fma(trit(bv,  9u), x[xb + 120u + j + 4u], s);
+          s = fma(trit(bv, 27u), x[xb + 120u + j + 6u], s);
+        }
+      }
+      acc = fma(d, s, acc);
+    }
+  }
+
+  s_red[t] = acc;
+  workgroupBarrier();
+  var stride : u32 = 16u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lane < stride) { s_red[t] = s_red[t] + s_red[t + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lane == 0u && in_range) { y[wid.y * dims.y_stride + row] = s_red[t]; }
+}
+`,k=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL indexed MoE twin of ptq1_0_f32_gemv.wgsl / dot_row_ptq1_warp in awzeal_qwen4_v2.cu.
+//
+//   y[p, row] = W[ids[p], row, :] · x[(p / x_div), :]    for p in [0, nb), row in [0, M)
+//
+// Matches the (ids, x_div) batching contract of lb2_bin_pass1.wgsl:
+//   - ffn_gate_exps / ffn_up_exps: M = 512, K = 2048, nb = n_tok * top_k, x_div = top_k (shares FWHT-rotated input per token)
+//   - ffn_down_exps              : M = 2048, K = 512, nb = n_tok * top_k, x_div = 1     (one FWHT-rotated SwiGLU row per pair)
+//
+// Dispatch: (ceil(M / 8), nb, 1). K must be a multiple of 128.
+
+const WARPS : u32 = 8u;
+const WORDS_PER_BLOCK : u32 = 7u;     // 28 B per 128-trit PTQ1_0 block
+
+struct P {
+  M : u32, K : u32, x_stride : u32, x_div : u32,
+  nb : u32, y_stride : u32, _p0 : u32, _p1 : u32,
+};
+
+@group(0) @binding(0) var<storage, read>       weights : array<u32>;   // [n_exp][M][K/128][7]
+@group(0) @binding(1) var<storage, read>       ids     : array<u32>;   // [nb] expert index per pair
+@group(0) @binding(2) var<storage, read>       x       : array<f32>;   // [nb / x_div][x_stride], rotated
+@group(0) @binding(3) var<storage, read_write> y       : array<f32>;   // [nb][y_stride]
+@group(0) @binding(4) var<uniform>             p       : P;
+
+var<workgroup> s_red : array<f32, 256>;
+
+fn trit(b : u32, m : u32) -> f32 {
+  return f32(i32((((b * m) & 0xffu) * 3u) >> 8u) - 1);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(workgroup_id) wid : vec3<u32>) {
+  let row_p = wid.y;
+  if (row_p >= p.nb) { return; }    // uniform
+  let t = lid.x;
+  let lane = t & 31u;
+  let warp = t >> 5u;
+  let row = wid.x * WARPS + warp;
+  let in_range = row < p.M;
+  let nb_k = p.K >> 7u;
+  let exp_id = ids[row_p];
+  let xb0 = (row_p / p.x_div) * p.x_stride;
+  let wrow = (exp_id * p.M + row) * nb_k * WORDS_PER_BLOCK;
+
+  var acc : f32 = 0.0;
+  if (in_range) {
+    for (var b : u32 = 0u; b < nb_k; b = b + 1u) {
+      let wb = wrow + b * WORDS_PER_BLOCK;
+      let d = unpack2x16float(weights[wb + 6u]).y;
+      let xb = xb0 + (b << 7u);
+      var s : f32 = 0.0;
+      if (lane < 26u) {
+        let bv = (weights[wb + (lane >> 2u)] >> ((lane & 3u) * 8u)) & 0xffu;
+        if (lane < 16u) {
+          s = fma(trit(bv,  1u), x[xb + lane +  0u], s);
+          s = fma(trit(bv,  3u), x[xb + lane + 16u], s);
+          s = fma(trit(bv,  9u), x[xb + lane + 32u], s);
+          s = fma(trit(bv, 27u), x[xb + lane + 48u], s);
+          s = fma(trit(bv, 81u), x[xb + lane + 64u], s);
+        } else if (lane < 24u) {
+          let j = lane - 16u;
+          s = fma(trit(bv,  1u), x[xb + 80u + j +  0u], s);
+          s = fma(trit(bv,  3u), x[xb + 80u + j +  8u], s);
+          s = fma(trit(bv,  9u), x[xb + 80u + j + 16u], s);
+          s = fma(trit(bv, 27u), x[xb + 80u + j + 24u], s);
+          s = fma(trit(bv, 81u), x[xb + 81u - 1u + j + 32u], s);
+        } else {
+          let j = lane - 24u;
+          s = fma(trit(bv,  1u), x[xb + 120u + j + 0u], s);
+          s = fma(trit(bv,  3u), x[xb + 120u + j + 2u], s);
+          s = fma(trit(bv,  9u), x[xb + 120u + j + 4u], s);
+          s = fma(trit(bv, 27u), x[xb + 120u + j + 6u], s);
+        }
+      }
+      acc = fma(d, s, acc);
+    }
+  }
+
+  s_red[t] = acc;
+  workgroupBarrier();
+  var stride : u32 = 16u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lane < stride) { s_red[t] = s_red[t] + s_red[t + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lane == 0u && in_range) {
+    y[row_p * p.y_stride + row] = s_red[t];
+  }
+}
+`,v=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -1653,7 +2317,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
 
   if (lane == 0u && in_range) { out[row * dims.n_cols + col] = partial[t]; }
 }
-`,h=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,y=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -1831,7 +2495,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
 
   if (valid) { out[row * dims.n_cols + col] = result; }
 }
-`,m=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,x=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -1886,7 +2550,7 @@ fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
     out_w[out_base + j] = select(-d, d, bit == 1u);
   }
 }
-`,g=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,L=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -2032,7 +2696,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
 
   if (valid) { out[row * dims.n_cols + col] = result; }
 }
-`,_=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,P=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -2091,7 +2755,7 @@ fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
     out_w[out_base + j] = f32(i32(q) - 1) * d;
   }
 }
-`,f=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,E=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -2248,7 +2912,438 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
 
   if (valid) { out[row * dims.n_cols + col] = result; }
 }
-`,b=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,q=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL Q4_K (ggml type 12) -> f32 dequant. Twin of dequantize_row_q4_K / the Q4_K path of
+// k_embed_q4k_to_hc in awzeal_qwen4_gguf.cu. Used once at load for the qwen4exp PLE projections
+// (blk.1.ple_key / ple_value) which the engine keeps in Q4_K.
+//
+//   block_q4_K = { f16 d ; f16 dmin ; u8 scales[12] ; u8 qs[128] } = 144 bytes = 36 u32, 256 weights
+//   64-weight group g (0..3): sub-block 2g uses the LOW nibbles of qs[32g .. 32g+32), sub-block 2g+1 the HIGH
+//     y[64g + l]      = d * sc(2g)   * (qs[32g+l] & 15) - dmin * m(2g)
+//     y[64g + 32 + l] = d * sc(2g+1) * (qs[32g+l] >> 4) - dmin * m(2g+1)
+//   (sc, m) = get_scale_min_k4(j, scales)
+// 144 B blocks are 4-byte aligned, so the GPU block IS the GGUF block. One thread per (block, g, l).
+
+struct P { n_blocks : u32, _p0 : u32, _p1 : u32, _p2 : u32 };
+
+@group(0) @binding(0) var<storage, read>       blocks : array<u32>;   // n_blocks * 36
+@group(0) @binding(1) var<storage, read_write> out_f  : array<f32>;   // n_blocks * 256
+@group(0) @binding(2) var<uniform>             p      : P;
+
+fn byte_at(base_word : u32, byte_index : u32) -> u32 {
+  return (blocks[base_word + (byte_index >> 2u)] >> ((byte_index & 3u) * 8u)) & 0xffu;
+}
+
+fn scale_of(bw : u32, j : u32) -> u32 {
+  if (j < 4u) { return byte_at(bw, 4u + j) & 63u; }
+  return (byte_at(bw, 4u + j + 4u) & 0x0fu) | ((byte_at(bw, 4u + j - 4u) >> 6u) << 4u);
+}
+fn min_of(bw : u32, j : u32) -> u32 {
+  if (j < 4u) { return byte_at(bw, 4u + j + 4u) & 63u; }
+  return (byte_at(bw, 4u + j + 4u) >> 4u) | ((byte_at(bw, 4u + j) >> 6u) << 4u);
+}
+
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let idx = (wg_.x + wg_.y * nwg_.x) * 128u + lid_.x;
+  if (idx >= p.n_blocks * 128u) { return; }
+  let blk = idx >> 7u;
+  let g   = (idx >> 5u) & 3u;
+  let l   = idx & 31u;
+  let bw  = blk * 36u;
+  let d    = unpack2x16float(blocks[bw] & 0xffffu).x;
+  let dmin = unpack2x16float(blocks[bw] >> 16u).x;
+  let q = byte_at(bw, 16u + g * 32u + l);
+  let sc0 = f32(scale_of(bw, 2u * g));
+  let m0  = f32(min_of(bw, 2u * g));
+  let sc1 = f32(scale_of(bw, 2u * g + 1u));
+  let m1  = f32(min_of(bw, 2u * g + 1u));
+  let o = blk * 256u + g * 64u + l;
+  out_f[o]       = (d * sc0) * f32(q & 0x0fu) - (dmin * m0);
+  out_f[o + 32u] = (d * sc1) * f32(q >> 4u)   - (dmin * m1);
+}
+`,S=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of k_gemm_q4k_b / dot_row_q4_K_warp in awzeal_qwen4_v2.cu —
+// native Q4_K (ggml type 12) GEMV with FLOAT (f32) activations.
+//
+//   block_q4_K = { f16 d ; f16 dmin ; u8 scales[12] ; u8 qs[128] } = 144 B = 36 u32, 256 weights.
+//   64-weight group g (0..3):
+//     w1 = (d * sc(2g))   * (qs[32g + lane] & 15) - (dmin * m(2g))
+//     w2 = (d * sc(2g+1)) * (qs[32g + lane] >> 4) - (dmin * m(2g+1))
+//
+// Workgroup = 256 threads = 8 warps (one output row per 32-lane warp), batch row = workgroup_id.y.
+// Dispatch: (ceil(M / 8), n_batch, 1). K must be a multiple of 256.
+
+const WARPS : u32 = 8u;
+const WORDS_PER_BLOCK : u32 = 36u;    // 144 B
+
+struct Dims { M : u32, K : u32, x_stride : u32, y_stride : u32 };
+
+@group(0) @binding(0) var<storage, read>       weights : array<u32>;   // [M][K/256][36]
+@group(0) @binding(1) var<storage, read>       x       : array<f32>;   // [n_batch][x_stride]
+@group(0) @binding(2) var<storage, read_write> y       : array<f32>;   // [n_batch][y_stride]
+@group(0) @binding(3) var<uniform>             dims    : Dims;
+
+var<workgroup> s_red : array<f32, 256>;
+
+fn byte_at(base_word : u32, byte_index : u32) -> u32 {
+  return (weights[base_word + (byte_index >> 2u)] >> ((byte_index & 3u) * 8u)) & 0xffu;
+}
+
+fn scale_of(bw : u32, j : u32) -> u32 {
+  if (j < 4u) { return byte_at(bw, 4u + j) & 63u; }
+  return (byte_at(bw, 4u + j + 4u) & 0x0fu) | ((byte_at(bw, 4u + j - 4u) >> 6u) << 4u);
+}
+
+fn min_of(bw : u32, j : u32) -> u32 {
+  if (j < 4u) { return byte_at(bw, 4u + j + 4u) & 63u; }
+  return (byte_at(bw, 4u + j + 4u) >> 4u) | ((byte_at(bw, 4u + j) >> 6u) << 4u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(workgroup_id) wid : vec3<u32>) {
+  let t = lid.x;
+  let lane = t & 31u;
+  let warp = t >> 5u;
+  let row = wid.x * WARPS + warp;
+  let in_range = row < dims.M;
+  let nb = dims.K >> 8u;
+  let xb0 = wid.y * dims.x_stride;
+  let wrow = row * nb * WORDS_PER_BLOCK;
+
+  var acc : f32 = 0.0;
+  if (in_range) {
+    for (var bi : u32 = 0u; bi < nb; bi = bi + 1u) {
+      let wb = wrow + bi * WORDS_PER_BLOCK;
+      let dm = unpack2x16float(weights[wb]);
+      let d = dm.x;
+      let dmin = dm.y;
+      let xb = xb0 + (bi << 8u);
+      for (var g : u32 = 0u; g < 4u; g = g + 1u) {
+        let sc1 = f32(scale_of(wb, 2u * g));
+        let m1  = f32(min_of(wb, 2u * g));
+        let sc2 = f32(scale_of(wb, 2u * g + 1u));
+        let m2  = f32(min_of(wb, 2u * g + 1u));
+        let qv  = byte_at(wb, 16u + g * 32u + lane);
+        let w1  = (d * sc1) * f32(qv & 0x0fu) - (dmin * m1);
+        let w2  = (d * sc2) * f32(qv >> 4u)   - (dmin * m2);
+        acc = fma(w1, x[xb + g * 64u + lane], acc);
+        acc = fma(w2, x[xb + g * 64u + 32u + lane], acc);
+      }
+    }
+  }
+
+  s_red[t] = acc;
+  workgroupBarrier();
+  var stride : u32 = 16u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lane < stride) { s_red[t] = s_red[t] + s_red[t + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lane == 0u && in_range) { y[wid.y * dims.y_stride + row] = s_red[t]; }
+}
+`,A=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of k_gemm_q6k_b / dot_row_q6_K_warp in awzeal_qwen4_v2.cu —
+// native Q6_K (ggml type 14) GEMV with FLOAT (f32) activations.
+//
+//   On-disk block_q6_K = { u8 ql[128] ; u8 qh[64] ; i8 scales[16] ; f16 d } = 210 B, 256 weights.
+//   On-GPU (wasp/sink-webgpu.ts repackQ6_K): 212 B = 53 u32 words per block (2 trailing pad bytes):
+//     words  0..31 : ql[0..127]
+//     words 32..47 : qh[0..63]
+//     words 48..51 : scales[0..15] (signed int8)
+//     word  52     : low 16 bits = f16 d, high 16 bits = 0 pad
+//
+// Workgroup = 256 threads = 8 warps (one output row per 32-lane warp), batch row = workgroup_id.y.
+// Dispatch: (ceil(M / 8), n_batch, 1). K must be a multiple of 256.
+
+const WARPS : u32 = 8u;
+const WORDS_PER_BLOCK : u32 = 53u;    // 212 B GPU layout (210 B GGUF + 2 B pad)
+
+struct Dims { M : u32, K : u32, x_stride : u32, y_stride : u32 };
+
+@group(0) @binding(0) var<storage, read>       weights : array<u32>;   // [M][K/256][53]
+@group(0) @binding(1) var<storage, read>       x       : array<f32>;   // [n_batch][x_stride]
+@group(0) @binding(2) var<storage, read_write> y       : array<f32>;   // [n_batch][y_stride]
+@group(0) @binding(3) var<uniform>             dims    : Dims;
+
+var<workgroup> s_red : array<f32, 256>;
+
+fn byte_at(base_word : u32, byte_index : u32) -> u32 {
+  return (weights[base_word + (byte_index >> 2u)] >> ((byte_index & 3u) * 8u)) & 0xffu;
+}
+
+fn sbyte_at(base_word : u32, byte_index : u32) -> f32 {
+  let b = byte_at(base_word, byte_index);
+  return f32(select(i32(b), i32(b) - 256, b >= 128u));
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(workgroup_id) wid : vec3<u32>) {
+  let t = lid.x;
+  let lane = t & 31u;
+  let warp = t >> 5u;
+  let row = wid.x * WARPS + warp;
+  let in_range = row < dims.M;
+  let nb = dims.K >> 8u;
+  let xb0 = wid.y * dims.x_stride;
+  let wrow = row * nb * WORDS_PER_BLOCK;
+  let is_off = lane >> 4u;
+
+  var acc : f32 = 0.0;
+  if (in_range) {
+    for (var bi : u32 = 0u; bi < nb; bi = bi + 1u) {
+      let wb = wrow + bi * WORDS_PER_BLOCK;
+      let d = unpack2x16float(weights[wb + 52u]).x;
+      let xb = xb0 + (bi << 8u);
+      for (var hf : u32 = 0u; hf < 2u; hf = hf + 1u) {
+        let ql0 = byte_at(wb, hf * 64u + lane);
+        let ql1 = byte_at(wb, hf * 64u + 32u + lane);
+        let qhv = byte_at(wb, 128u + hf * 32u + lane);
+        let sc0 = sbyte_at(wb, 192u + hf * 8u + is_off + 0u);
+        let sc2 = sbyte_at(wb, 192u + hf * 8u + is_off + 2u);
+        let sc4 = sbyte_at(wb, 192u + hf * 8u + is_off + 4u);
+        let sc6 = sbyte_at(wb, 192u + hf * 8u + is_off + 6u);
+        let q1 = f32(i32((ql0 & 0x0fu) | (((qhv >> 0u) & 3u) << 4u)) - 32);
+        let q2 = f32(i32((ql1 & 0x0fu) | (((qhv >> 2u) & 3u) << 4u)) - 32);
+        let q3 = f32(i32((ql0 >> 4u)   | (((qhv >> 4u) & 3u) << 4u)) - 32);
+        let q4 = f32(i32((ql1 >> 4u)   | (((qhv >> 6u) & 3u) << 4u)) - 32);
+        let kh = xb + hf * 128u + lane;
+        acc = fma(d * (sc0 * q1), x[kh +  0u], acc);
+        acc = fma(d * (sc2 * q2), x[kh + 32u], acc);
+        acc = fma(d * (sc4 * q3), x[kh + 64u], acc);
+        acc = fma(d * (sc6 * q4), x[kh + 96u], acc);
+      }
+    }
+  }
+
+  s_red[t] = acc;
+  workgroupBarrier();
+  var stride : u32 = 16u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lane < stride) { s_red[t] = s_red[t] + s_red[t + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lane == 0u && in_range) { y[wid.y * dims.y_stride + row] = s_red[t]; }
+}
+`,O=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
+// llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
+// NO third-party Space code (HF Spaces bonsai-* explicitly excluded).
+// Numerics: ggml_vec_dot_q8_0_q8_0 (ggml/src/ggml-cpu/quants.c) — per 32-block INTEGER dot of
+// int8 weights x int8 activations, then sumf += sumi * (d_w * d_a), blocks summed in f32.
+//
+// Q8_0 WEIGHTS x Q8_0 ACTIVATIONS, split-K, dot4I8Packed — the kernel behind every tensor of
+// an AitherBits dense-ptq1 checkpoint that is NOT a PTQ1_0 FFN: attn_*, ssm_out, ssm_alpha,
+// ssm_beta and the tied token_embd / LM head. Same structure as ptq1_0_q8_0_gemv.wgsl:
+// LANES threads split ONE output column's K blocks (a column's blocks are contiguous, so the
+// lanes' weight loads coalesce) and a deterministic tree reduce joins them. The grid carries a
+// row index, so prefill (n_rows > 1) and decode (n_rows == 1) share this one kernel.
+//
+// WEIGHT GPU LAYOUT — 36 B per 32-weight block (9 u32), repacked from the 34 B GGUF block in
+// wasp/sink-webgpu.ts (repackQ8_0):
+//     word 0      : f16 d in the LOW 16 bits (high 16 bits zero)
+//     words 1..8  : the 32 int8 weights, little-endian, weight 4j+m in byte m of word 1+j
+// The raw 34 B block ({f16 d; i8 qs[32]}) leaves its qs at byte offset 2, i.e. misaligned to
+// every word; the repack moves them to offset 4 so each u32 load is exactly one dot4I8Packed
+// operand. This is the same word layout quantize_q8_0.wgsl writes for activations
+// (act_d[b] = f16 in low bits, act_qs[8b..8b+7] = packed int8), so both operands of the dot
+// are read the same way.
+//
+// Buffers (same bind order as every other *_q8_0_{matmul,gemv}, so ops.ts builds one bind
+// group shape):
+//   weights  : array<u32>        — Q8_0 weights, 9 words/block, column-major by output col:
+//                                  column c's block i is at word (c*n_blk + i)*9
+//   act_d    : array<u32>        — per-32 f16 scales (low 16 bits)
+//   act_qs   : array<vec4<u32>>  — per-32 int8 activations, 2 vec4 per block
+//   out      : array<f32>        — [n_rows x n_cols], out[row*n_cols + col]
+//   dims     : uniform {K, n_cols, n_rows, col_tiles}  (col_tiles unused here; one uniform
+//              builder serves the GEMV and the K-tiled fallback)
+// K must be a multiple of 32 (a Q8_0 row is a whole number of blocks); act_qs is then a
+// multiple of 32 bytes, so the vec4 runtime-array length is exact.
+//
+// Dispatch: n_rows * ceil(n_cols / COLS_PER_WG) workgroups of WG threads, row-major
+// (dispatch1D folds into y past 65535; the 248320-row LM head needs 15520, tail workgroups of
+// a folded grid have row >= n_rows and write nothing).
+//
+// NUMERICS: each block's integer sum is exact; the f32 SUM ACROSS BLOCKS is lane-strided +
+// tree-reduced rather than ascending-i, so it matches the CPU reference (kernels/reference.ts
+// q8q8DotRow) to f32 reassociation error, not bit-for-bit — the same trade
+// ptq1_0_q8_0_gemv.wgsl documents. The tree pairs lanes by id, never by arrival: deterministic.
+//
+// LANES/WG are NOT hardware-tuned (no timestamp profile was taken for this kernel, unlike
+// ptq1_0_q8_0_gemv); 8 lanes x 16 columns mirrors the PTQ1_0 measurement's "fewer lanes win"
+// finding. Re-measure before quoting a bandwidth number.
+
+const WORDS_PER_Q8W : u32 = 9u;
+const WG : u32 = 128u;
+const LANES : u32 = 8u;                 // threads cooperating on one output column
+const COLS_PER_WG : u32 = WG / LANES;   // output columns per workgroup (16)
+
+struct Dims { K : u32, n_cols : u32, n_rows : u32, col_tiles : u32 };
+
+@group(0) @binding(0) var<storage, read> weights : array<u32>;
+@group(0) @binding(1) var<storage, read> act_d   : array<u32>;
+@group(0) @binding(2) var<storage, read> act_qs  : array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> out : array<f32>;
+@group(0) @binding(4) var<uniform> dims : Dims;
+
+var<workgroup> partial : array<f32, WG>;
+
+@compute @workgroup_size(WG)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(workgroup_id) wid : vec3<u32>,
+        @builtin(num_workgroups) nwg : vec3<u32>) {
+  let t = lid.x;
+  let lane = t % LANES;
+  let sub = t / LANES;
+  // Flat workgroup index across a possibly-2D grid (row-major: col_groups per row).
+  let flat = wid.x + wid.y * nwg.x;
+  let col_groups = (dims.n_cols + COLS_PER_WG - 1u) / COLS_PER_WG;
+  let row = flat / col_groups;
+  let col = (flat % col_groups) * COLS_PER_WG + sub;
+  let n_blk = dims.K / 32u;
+  // \`in_range\`, NOT \`active\` (reserved word in WGSL). The row bound matters: a folded 2-D grid
+  // has tail workgroups past the last row.
+  let in_range = col < dims.n_cols && row < dims.n_rows;
+  let ab = row * n_blk;                    // this row's first activation block
+
+  var acc_f : f32 = 0.0;
+  // The guard is on the ACCUMULATION only, never around a barrier.
+  if (in_range) {
+    var i : u32 = lane;
+    loop {
+      if (i >= n_blk) { break; }
+      let wb = (col * n_blk + i) * WORDS_PER_Q8W;
+      let d_w = unpack2x16float(weights[wb] & 0xffffu).x;
+      let d_a = unpack2x16float(act_d[ab + i] & 0xffffu).x;
+      let a = act_qs[(ab + i) * 2u];
+      let b = act_qs[(ab + i) * 2u + 1u];
+      let sumi = dot4I8Packed(weights[wb + 1u], a.x) + dot4I8Packed(weights[wb + 2u], a.y)
+               + dot4I8Packed(weights[wb + 3u], a.z) + dot4I8Packed(weights[wb + 4u], a.w)
+               + dot4I8Packed(weights[wb + 5u], b.x) + dot4I8Packed(weights[wb + 6u], b.y)
+               + dot4I8Packed(weights[wb + 7u], b.z) + dot4I8Packed(weights[wb + 8u], b.w);
+      acc_f = acc_f + f32(sumi) * (d_w * d_a);
+      i = i + LANES;
+    }
+  }
+  partial[t] = acc_f;
+  workgroupBarrier();
+  // Tree reduce the LANES lanes of each column (adjacent threads), pairing by lane id.
+  var stride : u32 = LANES / 2u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lane < stride) { partial[t] = partial[t] + partial[t + stride]; }
+    workgroupBarrier();
+    stride = stride / 2u;
+  }
+  if (lane == 0u && in_range) {
+    out[row * dims.n_cols + col] = partial[t];
+  }
+}
+`,T=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
+// llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
+// NO third-party Space code (HF Spaces bonsai-* explicitly excluded).
+// Numerics: ggml_vec_dot_q8_0_q8_0 (ggml/src/ggml-cpu/quants.c) — per 32-block INTEGER dot of
+// int8 weights x int8 activations, then sumf += sumi * (d_w * d_a), blocks summed in f32.
+//
+// Q8_0 WEIGHTS x Q8_0 ACTIVATIONS, K-TILED FALLBACK — used when the WGSL implementation has no
+// packed_4x8_integer_dot_product (dot4I8Packed), where q8_0_q8_0_gemv.wgsl would not compile.
+// Slow but correct; same buffers, same uniform, same output as the GEMV (see its header for the
+// 36 B / 9-word GPU weight layout, which is what the repack in wasp/sink-webgpu.ts writes).
+//
+// One thread = one output element. One workgroup = 64 output columns of ONE activation row
+// (dispatch nRows * col_tiles workgroups, col_tiles = ceil(n_cols/64)); the row's activation is
+// staged through workgroup memory TILE_BLK blocks at a time with fully coalesced loads, because
+// all 64 threads read the SAME activation and only differ in their weight column. Blocks are
+// summed in ascending i, i.e. the SAME f32 order as the CPU reference q8q8DotRow — so this
+// kernel is the bit-for-bit anchor and the GEMV is the reassociated one.
+//
+// int8 x int8 is done in i32 with sign extension (no dot4I8Packed): each weight/activation byte
+// is extracted from its u32 and sign-extended with (b ^ 0x80) - 0x80.
+
+const WORDS_PER_Q8W : u32 = 9u;
+const TILE_BLK : u32 = 64u;            // 32-weight blocks per K-tile (2048 K elements)
+
+struct Dims { K : u32, n_cols : u32, n_rows : u32, col_tiles : u32 };
+
+@group(0) @binding(0) var<storage, read> weights : array<u32>;
+@group(0) @binding(1) var<storage, read> act_d   : array<u32>;
+@group(0) @binding(2) var<storage, read> act_qs  : array<u32>;
+@group(0) @binding(3) var<storage, read_write> out : array<f32>;
+@group(0) @binding(4) var<uniform> dims : Dims;
+
+var<workgroup> sh_d  : array<u32, 64>;     // TILE_BLK
+var<workgroup> sh_qs : array<u32, 512>;    // TILE_BLK * 8
+
+fn sext8(b : u32) -> i32 {
+  return (i32(b) ^ 0x80) - 0x80;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(workgroup_id) wid : vec3<u32>,
+        @builtin(num_workgroups) nwg : vec3<u32>) {
+  let local = lid.x;
+  let wg = wid.x + wid.y * nwg.x;           // flat index over a possibly-2D grid
+  let row = wg / dims.col_tiles;            // uniform across the workgroup
+  if (row >= dims.n_rows) { return; }       // whole workgroup returns or none
+  let col = (wg % dims.col_tiles) * 64u + local;
+  let valid = col < dims.n_cols;
+
+  let n_blk = dims.K / 32u;
+  let a_base = row * n_blk;
+
+  var result : f32 = 0.0;
+  var c0 : u32 = 0u;
+  loop {
+    if (c0 >= n_blk) { break; }
+    let cn = min(TILE_BLK, n_blk - c0);     // blocks in this tile (uniform)
+    var t : u32 = local;
+    loop { if (t >= cn) { break; } sh_d[t] = act_d[a_base + c0 + t]; t = t + 64u; }
+    t = local;
+    loop { if (t >= cn * 8u) { break; } sh_qs[t] = act_qs[(a_base + c0) * 8u + t]; t = t + 64u; }
+    workgroupBarrier();
+
+    if (valid) {
+      var il : u32 = 0u;
+      loop {
+        if (il >= cn) { break; }
+        let wb = (col * n_blk + c0 + il) * WORDS_PER_Q8W;
+        let d_w = unpack2x16float(weights[wb] & 0xffffu).x;
+        let d_a = unpack2x16float(sh_d[il] & 0xffffu).x;
+        var sumi : i32 = 0;                  // INTEGER accumulation (order-free)
+        for (var wi : u32 = 0u; wi < 8u; wi = wi + 1u) {
+          let ww = weights[wb + 1u + wi];
+          let aw = sh_qs[il * 8u + wi];
+          for (var m : u32 = 0u; m < 4u; m = m + 1u) {
+            sumi = sumi + sext8((ww >> (m * 8u)) & 0xffu) * sext8((aw >> (m * 8u)) & 0xffu);
+          }
+        }
+        result = result + f32(sumi) * (d_w * d_a);
+        il = il + 1u;
+      }
+    }
+    workgroupBarrier();                      // all threads done with shared before next tile
+    c0 = c0 + TILE_BLK;
+  }
+
+  if (valid) { out[row * dims.n_cols + col] = result; }
+}
+`,R=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -2330,7 +3425,466 @@ fn main(@builtin(workgroup_id) wg : vec3<u32>, @builtin(local_invocation_id) lid
     }
   }
 }
-`,w=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,G=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of the fused ssm_beta_alpha scalar prep in awzeal_qwen4_v2.cu
+// (k_qwen4_deltanet_split_b / k_qwen4_deltanet_chunk):
+//   ba[tok] is [beta_raw[0..H-1] | alpha_raw[0..H-1]] (H = 32 v-heads, 64 floats/token)
+//   beta_out[tok, h] = sigmoid(ba[tok, h])
+//   g_out[tok, h]    = exp(softplus(ba[tok, H + h] + dt_bias[h]) * ssm_a[h])
+
+struct P { n_tokens : u32, heads : u32, _p0 : u32, _p1 : u32 };
+
+@group(0) @binding(0) var<storage, read>       ba       : array<f32>;   // [n_tokens][2 * heads]
+@group(0) @binding(1) var<storage, read>       ssm_a    : array<f32>;   // [heads] (pre-baked <= 0)
+@group(0) @binding(2) var<storage, read>       dt_bias  : array<f32>;   // [heads]
+@group(0) @binding(3) var<storage, read_write> g_out    : array<f32>;   // [n_tokens][heads]
+@group(0) @binding(4) var<storage, read_write> beta_out : array<f32>;   // [n_tokens][heads]
+@group(0) @binding(5) var<uniform>             p        : P;
+
+fn softplus_stable(x : f32) -> f32 {
+  return max(x, 0.0) + log(1.0 + exp(-abs(x)));
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let idx = (wg_.x + wg_.y * nwg_.x) * 64u + lid_.x;
+  let total = p.n_tokens * p.heads;
+  if (idx >= total) { return; }
+  let tok = idx / p.heads;
+  let h   = idx % p.heads;
+  let bbase = tok * (2u * p.heads);
+  let beta_raw  = ba[bbase + h];
+  let alpha_raw = ba[bbase + p.heads + h];
+  let sp = softplus_stable(alpha_raw + dt_bias[h]);
+  g_out[idx]    = exp(sp * ssm_a[h]);
+  beta_out[idx] = 1.0 / (1.0 + exp(-beta_raw));
+}
+`,W=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of k_gdn_l2norm_heads_b in awzeal_qwen4_v2.cu:
+// per-head parameter-free L2 normalisation with max(norm, eps) floor:
+//   y[row, i] = x[row, i] / max(sqrt(sum_j x[row, j]^2), eps)
+// One workgroup of 128 threads per (token, head) row.
+
+struct P { n_rows : u32, head_dim : u32, eps : f32, _p0 : u32 };
+
+@group(0) @binding(0) var<storage, read>       x : array<f32>;   // [n_rows][head_dim]
+@group(0) @binding(1) var<storage, read_write> y : array<f32>;   // [n_rows][head_dim]
+@group(0) @binding(2) var<uniform>             p : P;
+
+const WG : u32 = 128u;
+var<workgroup> partial : array<f32, WG>;
+
+@compute @workgroup_size(WG)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let row = wg_.x + wg_.y * nwg_.x;
+  let live = row < p.n_rows;
+  let tid = lid_.x;
+  let base = row * p.head_dim;
+
+  var ss : f32 = 0.0;
+  if (live) {
+    var i : u32 = tid;
+    loop {
+      if (i >= p.head_dim) { break; }
+      let v = x[base + i];
+      ss = ss + v * v;
+      i = i + WG;
+    }
+  }
+  partial[tid] = ss;
+  workgroupBarrier();
+
+  var s : u32 = WG >> 1u;
+  loop {
+    if (s == 0u) { break; }
+    if (tid < s) { partial[tid] = partial[tid] + partial[tid + s]; }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+
+  let nr = sqrt(partial[0]);
+  let sc = 1.0 / max(nr, p.eps);
+  if (live) {
+    var o : u32 = tid;
+    loop {
+      if (o >= p.head_dim) { break; }
+      y[base + o] = x[base + o] * sc;
+      o = o + WG;
+    }
+  }
+}
+`,N=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of k_gemm_bf16_b / k_gemm_f32_b in awzeal_qwen4_v2.cu —
+// dense f32 GEMV with an explicit output scale factor (e.g. inv_hc = 0.25 for hc_*_down_inject
+// and output_hc_down; 1.0 for hc_*_up, ssm_beta_alpha, and ffn_gate_inp).
+// Weights are f32 [M][K] (BF16 tensors are widened losslessly on upload by wasp/sink-webgpu.ts).
+//
+// Workgroup = 256 threads = 8 warps (one output row per 32-lane warp), token row = workgroup_id.y.
+// Dispatch: (ceil(M / 8), n_tok, 1).
+
+const WARPS : u32 = 8u;
+
+struct P {
+  M : u32, K : u32, x_stride : u32, y_stride : u32,
+  n_tok : u32, scale : f32, _p0 : u32, _p1 : u32,
+};
+
+@group(0) @binding(0) var<storage, read>       w : array<f32>;   // [M][K]
+@group(0) @binding(1) var<storage, read>       x : array<f32>;   // [n_tok][x_stride]
+@group(0) @binding(2) var<storage, read_write> y : array<f32>;   // [n_tok][y_stride]
+@group(0) @binding(3) var<uniform>             p : P;
+
+var<workgroup> s_red : array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(workgroup_id) wid : vec3<u32>) {
+  let t = lid.x;
+  let lane = t & 31u;
+  let warp = t >> 5u;
+  let row = wid.x * WARPS + warp;
+  let tok = wid.y;
+  let in_range = (row < p.M) && (tok < p.n_tok);
+
+  var acc : f32 = 0.0;
+  if (in_range) {
+    let wb = row * p.K;
+    let xb = tok * p.x_stride;
+    var k : u32 = lane;
+    loop {
+      if (k >= p.K) { break; }
+      acc = fma(w[wb + k], x[xb + k], acc);
+      k = k + 32u;
+    }
+  }
+
+  s_red[t] = acc;
+  workgroupBarrier();
+  var stride : u32 = 16u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lane < stride) { s_red[t] = s_red[t] + s_red[t + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  if (lane == 0u && in_range) {
+    y[tok * p.y_stride + row] = s_red[t] * p.scale;
+  }
+}
+`,D=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of k_hc_combine_b in awzeal_qwen4_v2.cu:
+//   res_hc[tok, s*E + j] += blk_out[tok, j] * (2.0 * sigmoid(lo_inj[tok, inj_off + s]))
+
+struct P {
+  E : u32, HC : u32, lo_stride : u32, inj_off : u32,
+  n_tok : u32, _p0 : u32, _p1 : u32, _p2 : u32,
+};
+
+@group(0) @binding(0) var<storage, read_write> res_hc  : array<f32>;   // [n_tok][HC*E]
+@group(0) @binding(1) var<storage, read>       blk_out : array<f32>;   // [n_tok][E]
+@group(0) @binding(2) var<storage, read>       lo_inj  : array<f32>;   // [n_tok][lo_stride]
+@group(0) @binding(3) var<uniform>             p       : P;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let idx = (wg_.x + wg_.y * nwg_.x) * 256u + lid_.x;
+  if (idx >= p.n_tok * p.E) { return; }
+  let tok = idx / p.E;
+  let j   = idx % p.E;
+  let bo  = blk_out[idx];
+  let rbase = tok * p.HC * p.E;
+  let ibase = tok * p.lo_stride + p.inj_off;
+  for (var s : u32 = 0u; s < p.HC; s = s + 1u) {
+    let w = 2.0 / (1.0 + exp(-lo_inj[ibase + s]));
+    let ro = rbase + s * p.E + j;
+    res_hc[ro] = res_hc[ro] + bo * w;
+  }
+}
+`,I=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of the broadcast half of k_embed_q4k_to_hc_b in awzeal_qwen4_v2.cu:
+// broadcasts token embeddings emb[n_tok, E] across all HC hyper-connection streams res_hc[n_tok, HC, E].
+
+struct P { E : u32, HC : u32, n_tok : u32, _p0 : u32 };
+
+@group(0) @binding(0) var<storage, read>       emb    : array<f32>;   // [n_tok][E]
+@group(0) @binding(1) var<storage, read_write> res_hc : array<f32>;   // [n_tok][HC][E]
+@group(0) @binding(2) var<uniform>             p      : P;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let idx = (wg_.x + wg_.y * nwg_.x) * 256u + lid_.x;
+  if (idx >= p.n_tok * p.E) { return; }
+  let tok = idx / p.E;
+  let j   = idx % p.E;
+  let val = emb[idx];
+  let dst_base = tok * p.HC * p.E;
+  for (var s : u32 = 0u; s < p.HC; s = s + 1u) {
+    res_hc[dst_base + s * p.E + j] = val;
+  }
+}
+`,B=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of k_hc_pre_mix_b in awzeal_qwen4_v2.cu:
+//   cur[tok, j] = (1 / HC) * sum_{s=0..HC-1} xn[tok, s*E + j] * sigmoid(gate[tok, s*E + j])
+
+struct P { E : u32, HC : u32, n_tok : u32, _p0 : u32 };
+
+@group(0) @binding(0) var<storage, read>       xn   : array<f32>;   // [n_tok][HC*E]
+@group(0) @binding(1) var<storage, read>       gate : array<f32>;   // [n_tok][HC*E]
+@group(0) @binding(2) var<storage, read_write> cur  : array<f32>;   // [n_tok][E]
+@group(0) @binding(3) var<uniform>             p    : P;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let idx = (wg_.x + wg_.y * nwg_.x) * 256u + lid_.x;
+  if (idx >= p.n_tok * p.E) { return; }
+  let tok = idx / p.E;
+  let j   = idx % p.E;
+  let base = tok * p.HC * p.E;
+  var acc : f32 = 0.0;
+  for (var s : u32 = 0u; s < p.HC; s = s + 1u) {
+    let o = base + s * p.E + j;
+    let g = 1.0 / (1.0 + exp(-gate[o]));
+    acc = acc + xn[o] * g;
+  }
+  cur[idx] = acc / f32(p.HC);
+}
+`,C=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of k_silu_compact_b in awzeal_qwen4_v2.cu:
+// extracts the first N (= 256) low-rank elements from src[n_tok][src_stride] (stride 260 for block HC,
+// 256 for output HC) and applies SiLU into dst[n_tok][N], leaving src untouched so its trailing HC
+// injection logits remain intact for qwen4_hc_combine.
+
+struct P { N : u32, src_stride : u32, n_tok : u32, _p0 : u32 };
+
+@group(0) @binding(0) var<storage, read>       src : array<f32>;   // [n_tok][src_stride]
+@group(0) @binding(1) var<storage, read_write> dst : array<f32>;   // [n_tok][N]
+@group(0) @binding(2) var<uniform>             p   : P;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let idx = (wg_.x + wg_.y * nwg_.x) * 256u + lid_.x;
+  if (idx >= p.n_tok * p.N) { return; }
+  let tok = idx / p.N;
+  let i   = idx % p.N;
+  let v   = src[tok * p.src_stride + i];
+  dst[idx] = v / (1.0 + exp(-v));
+}
+`,j=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of k_lb2_swiglu_b in awzeal_qwen4_v2.cu:
+// applies SwiGLU across the two halves of a fused [nb, 2 * inter] gate|up buffer (TYPE_LB2_BIN
+// ffn_gate_up_exps): act[p, i] = silu(gu[p, i]) * gu[p, inter + i].
+
+struct P { nb : u32, inter : u32, _p0 : u32, _p1 : u32 };
+
+@group(0) @binding(0) var<storage, read>       gu  : array<f32>;   // [nb][2 * inter]
+@group(0) @binding(1) var<storage, read_write> act : array<f32>;   // [nb][inter]
+@group(0) @binding(2) var<uniform>             p   : P;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let idx = (wg_.x + wg_.y * nwg_.x) * 256u + lid_.x;
+  if (idx >= p.nb * p.inter) { return; }
+  let pair = idx / p.inter;
+  let i    = idx % p.inter;
+  let base = pair * (2u * p.inter);
+  let g    = gu[base + i];
+  let u    = gu[base + p.inter + i];
+  act[idx] = (g / (1.0 + exp(-g))) * u;
+}
+`,K=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of k_lb2_down_combine_b / k_moe_down_accum_mixed_b combine stage in
+// awzeal_qwen4_v2.cu:
+//   out[tok, r] = sum_{k=0..top_k-1} topk_w[tok, k] * exp_down[(tok * top_k + k), r]
+//               + sh_down[tok, r] * sh_gate[tok]
+
+struct P { E : u32, top_k : u32, n_tok : u32, _p0 : u32 };
+
+@group(0) @binding(0) var<storage, read>       exp_down : array<f32>;   // [n_tok * top_k][E]
+@group(0) @binding(1) var<storage, read>       topk_w   : array<f32>;   // [n_tok][top_k]
+@group(0) @binding(2) var<storage, read>       sh_down  : array<f32>;   // [n_tok][E]
+@group(0) @binding(3) var<storage, read>       sh_gate  : array<f32>;   // [n_tok]
+@group(0) @binding(4) var<storage, read_write> out      : array<f32>;   // [n_tok][E]
+@group(0) @binding(5) var<uniform>             p        : P;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let idx = (wg_.x + wg_.y * nwg_.x) * 256u + lid_.x;
+  if (idx >= p.n_tok * p.E) { return; }
+  let tok = idx / p.E;
+  let r   = idx % p.E;
+  let wbase = tok * p.top_k;
+  var acc : f32 = 0.0;
+  for (var k : u32 = 0u; k < p.top_k; k = k + 1u) {
+    acc = fma(topk_w[wbase + k], exp_down[(wbase + k) * p.E + r], acc);
+  }
+  out[idx] = fma(sh_down[idx], sh_gate[tok], acc);
+}
+`,M=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+// © 2026 Aitherium, LLC. Original work.
+// Clean-room WGSL twin of k_moe_router_select_and_shgate_b in awzeal_qwen4_v2.cu:
+//   1. sh_gate[tok] = sigmoid(dot(sh_gate_w[0..E-1], x_in[tok, 0..E-1]))
+//   2. probs[0..n_exp-1] = softmax(logits[tok, 0..n_exp-1])  (supports dynamic n_exp <= 256, e.g. 64/128/256)
+//   3. top_k (= 8) deterministic argmax rounds (tie-broken to lower expert index) + renormalisation to sum=1.
+//
+// One workgroup of 256 threads per token. Dispatch: (n_tok, 1, 1) or via dispatch1D(n_tok * 256, 256).
+
+const WG : u32 = 256u;
+
+struct P { n_exp : u32, top_k : u32, E : u32, n_tok : u32 };
+
+@group(0) @binding(0) var<storage, read>       logits    : array<f32>;   // [n_tok][n_exp]
+@group(0) @binding(1) var<storage, read>       sh_gate_w : array<f32>;   // [E]
+@group(0) @binding(2) var<storage, read>       x_in      : array<f32>;   // [n_tok][E]
+@group(0) @binding(3) var<storage, read_write> topk_ids  : array<u32>;   // [n_tok][top_k]
+@group(0) @binding(4) var<storage, read_write> topk_w    : array<f32>;   // [n_tok][top_k]
+@group(0) @binding(5) var<storage, read_write> sh_gate   : array<f32>;   // [n_tok]
+@group(0) @binding(6) var<uniform>             p         : P;
+
+var<workgroup> s_red  : array<f32, WG>;
+var<workgroup> s_val  : array<f32, WG>;
+var<workgroup> s_idx  : array<u32, WG>;
+var<workgroup> s_topw : array<f32, 16>;
+var<workgroup> s_topi : array<u32, 16>;
+
+@compute @workgroup_size(WG)
+fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
+        @builtin(local_invocation_id) lid_ : vec3<u32>,
+        @builtin(num_workgroups) nwg_ : vec3<u32>) {
+  let tok = wg_.x + wg_.y * nwg_.x;
+  if (tok >= p.n_tok) { return; }   // uniform across the workgroup
+  let tid = lid_.x;
+
+  // 1. Shared-expert scalar gate: sigmoid(dot(sh_gate_w, x_in[tok]))
+  let xbase = tok * p.E;
+  var sg : f32 = 0.0;
+  var i : u32 = tid;
+  loop {
+    if (i >= p.E) { break; }
+    sg = fma(sh_gate_w[i], x_in[xbase + i], sg);
+    i = i + WG;
+  }
+  s_red[tid] = sg;
+  workgroupBarrier();
+  var s : u32 = WG >> 1u;
+  loop {
+    if (s == 0u) { break; }
+    if (tid < s) { s_red[tid] = s_red[tid] + s_red[tid + s]; }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  if (tid == 0u) {
+    sh_gate[tok] = 1.0 / (1.0 + exp(-s_red[0]));
+  }
+  workgroupBarrier();
+
+  // 2. Softmax over live router logits [0, n_exp)
+  let live = tid < p.n_exp;
+  var raw_v : f32 = -3.402823e38;
+  if (live) {
+    raw_v = logits[tok * p.n_exp + tid];
+  }
+  s_red[tid] = raw_v;
+  workgroupBarrier();
+  s = WG >> 1u;
+  loop {
+    if (s == 0u) { break; }
+    if (tid < s) { s_red[tid] = max(s_red[tid], s_red[tid + s]); }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  let gmax = s_red[0];
+  workgroupBarrier();
+  var ex : f32 = 0.0;
+  if (live) {
+    ex = exp(raw_v - gmax);
+  }
+  s_red[tid] = ex;
+  workgroupBarrier();
+  s = WG >> 1u;
+  loop {
+    if (s == 0u) { break; }
+    if (tid < s) { s_red[tid] = s_red[tid] + s_red[tid + s]; }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  let sum_ex = s_red[0];
+  workgroupBarrier();
+  let inv_sum = select(1.0, 1.0 / sum_ex, sum_ex > 0.0);
+  var prob : f32 = -4.0;
+  if (live) {
+    prob = ex * inv_sum;
+  }
+
+  // 3. Deterministic top-k selection (ties go to lower expert index) + renormalisation
+  for (var k : u32 = 0u; k < p.top_k; k = k + 1u) {
+    s_val[tid] = prob;
+    s_idx[tid] = tid;
+    workgroupBarrier();
+    s = WG >> 1u;
+    loop {
+      if (s == 0u) { break; }
+      if (tid < s) {
+        let bv = s_val[tid];
+        let bi = s_idx[tid];
+        let ov = s_val[tid + s];
+        let oi = s_idx[tid + s];
+        if (ov > bv || (ov == bv && oi < bi)) {
+          s_val[tid] = ov;
+          s_idx[tid] = oi;
+        }
+      }
+      workgroupBarrier();
+      s = s >> 1u;
+    }
+    if (tid == 0u) {
+      s_topw[k] = s_val[0];
+      s_topi[k] = s_idx[0];
+    }
+    workgroupBarrier();
+    if (tid == s_topi[k]) {
+      prob = -2.0;
+    }
+  }
+
+  if (tid == 0u) {
+    var wsum : f32 = 0.0;
+    for (var k : u32 = 0u; k < p.top_k; k = k + 1u) {
+      wsum = wsum + s_topw[k];
+    }
+    let inv_w = select(1.0, 1.0 / wsum, wsum > 0.0);
+    let obase = tok * p.top_k;
+    for (var k : u32 = 0u; k < p.top_k; k = k + 1u) {
+      topk_ids[obase + k] = s_topi[k];
+      topk_w[obase + k]   = s_topw[k] * inv_w;
+    }
+  }
+}
+`,Q=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -2392,7 +3946,7 @@ fn main(@builtin(workgroup_id) wg : vec3<u32>, @builtin(local_invocation_id) lid
     o = o + WG;
   }
 }
-`,k=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,U=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -2462,7 +4016,7 @@ fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
   data[i0] = x0 * c - x1 * s;
   data[i1] = x0 * s + x1 * c;
 }
-`,v=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,H=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -2520,7 +4074,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>) {
     maxval[0] = best_val[0];
   }
 }
-`,y=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,z=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -2579,7 +4133,7 @@ fn main() {
   let inv = select(0.0, 1.0 / l, l > 0.0);
   for (var d : u32 = 0u; d < hd; d = d + 1u) { out[d] = acc[d] * inv; }
 }
-`,x=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,F=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -2781,7 +4335,7 @@ fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
     if (d < hd) { out[q_base + d] = acc[i] * inv; }
   }
 }
-`,P=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,X=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation — WGSL kernels ported from the PrismML
 // llama.cpp fork (github.com/PrismML-Eng/llama.cpp @ prism, Aitherium/PrismML-owned).
@@ -2811,7 +4365,7 @@ fn main(@builtin(workgroup_id) wg_ : vec3<u32>,
   if (i >= n) { return; }
   out[i] = silu(gate[i]) * up[i];
 }
-`,E=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
+`,Y=`// SPDX-License-Identifier: LicenseRef-Aitherium-Proprietary
 // © 2026 Aitherium, LLC. Original work.
 // Original Aitherium WebGPU implementation.
 //
@@ -3037,4 +4591,4 @@ fn upsample_nearest_main(@builtin(global_invocation_id) gid : vec3<u32>,
   let sy = oy / up.scale;
   uy[idx] = ux[ch * up.h * up.w + sy * up.w + sx];
 }
-`,q={causal_conv1d:e,deltanet:n,deltanet_gate:t,deltanet_seq:r,elementwise:i,elementwise_inplace:a,fwht_1024:o,fwht_512:s,image_ops:d,kv_quant_4bit:l,logit_topk:u,ptq1_0_dequant:c,ptq1_0_q8_0_gemv:p,ptq1_0_q8_0_matmul:h,q1_0_dequant:m,q1_0_q8_0_matmul:g,q2_0_dequant:_,q2_0_q8_0_matmul:f,quantize_q8_0:b,rmsnorm:w,rope_imrope:k,sampling:v,softmax_attn:y,softmax_attn_batched:x,swiglu:P,vae_ops:E};export{q as WGSL_SOURCES};
+`,V={causal_conv1d:e,deltanet:n,deltanet_gate:r,deltanet_seq:t,elementwise:i,elementwise_inplace:a,fwht_1024:o,fwht_512:s,image_ops:u,kv_quant_4bit:l,lb2_bin_pass1:d,lb2_bin_pass2:c,logit_topk:p,ple_conv_add:_,ple_gate_value:g,ple_gemv_f32:h,ple_grouped_rmsnorm:f,ple_q5_0_gather:m,ptq1_0_dequant:w,ptq1_0_f32_gemv:b,ptq1_0_indexed_gemv:k,ptq1_0_q8_0_gemv:v,ptq1_0_q8_0_matmul:y,q1_0_dequant:x,q1_0_q8_0_matmul:L,q2_0_dequant:P,q2_0_q8_0_matmul:E,q4_k_dequant:q,q4_k_f32_gemv:S,q6_k_f32_gemv:A,q8_0_q8_0_gemv:O,q8_0_q8_0_matmul:T,quantize_q8_0:R,qwen4_gdn_gate:G,qwen4_gdn_l2norm:W,qwen4_gemv_f32_scaled:N,qwen4_hc_combine:D,qwen4_hc_embed:I,qwen4_hc_pre_mix:B,qwen4_hc_silu_slice:C,qwen4_lb2_swiglu:j,qwen4_moe_combine:K,qwen4_moe_router:M,rmsnorm:Q,rope_imrope:U,sampling:H,softmax_attn:z,softmax_attn_batched:F,swiglu:X,vae_ops:Y};export{V as WGSL_SOURCES};

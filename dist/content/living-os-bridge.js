@@ -25,9 +25,11 @@
   const core = window.__awcLivingOsCore
   if (!core) return
   if (window.__aitherOverlay) return
-  // Never over the OS itself, never on the social surfaces (repeated here because the
-  // activeTab path reaches pages the registered script's excludeMatches never sees).
+  // Never over the OS itself, local OS app windows (Command Center, Decision Center, local IDE),
+  // or social surfaces (repeated here because activeTab reaches pages excludeMatches never sees).
   if (core.guardedHost(location.hostname)) return
+  if (/(^|\.)(discord\.com|discordapp\.com)$/i.test(location.hostname)) return
+  if (/^(127\.0\.0\.1|localhost|\[::1\]|::1)$/i.test(location.hostname)) return
   if (window.top !== window) return
 
   window.__aitherOverlay = true
@@ -403,42 +405,260 @@
   }
 
   // Push the page's content clear of the dock (owner: "push the page up, not float
-  // over it"). html AND body, plus the SPA's own scroll containers.
+  // over it"). Handles BOTH normal scrolling documents AND full-viewport 100vh SPAs
+  // (Antigravity, Discord, Gmail, Slack) plus position:fixed edge-anchored bars.
   const EDGE_PAD_PROP = { bottom: 'paddingBottom', top: 'paddingTop', left: 'paddingLeft', right: 'paddingRight' }
-  const padded = new Set()
-  function applyPagePad() {
-    const prop = EDGE_PAD_PROP[dockHint.edge]
-    const horizontal = dockHint.edge === 'left' || dockHint.edge === 'right'
-    const pad = core.pagePad(viewState())
-    const px = pad ? pad + 'px' : ''
-    // Clear everything we padded before (the dock may have moved edges, a scroller
-    // may have stopped scrolling), then pad afresh.
-    for (const [el, p] of padded) {
-      try {
-        el.style[p] = ''
-      } catch {
-        /* gone */
-      }
+  const RESERVE_STYLE_ID = 'aither-os-viewport-reserve'
+  const OWN_ELS = new Set([host, hint, minBtn, closeBtn, restoreBtn])
+  const savedStyles = new Map() // el -> Map<prop, { val, prio }>
+  let padObserver = null
+  let padDebounce = null
+  let lastPadEdge = ''
+  let lastPadPx = 0
+  let lastPadSpa = false
+
+  function setTrackedStyle(el, prop, val, priority = '') {
+    if (!el || !el.style) return
+    let map = savedStyles.get(el)
+    if (!map) {
+      map = new Map()
+      savedStyles.set(el, map)
     }
-    padded.clear()
-    if (!pad) return
-    for (const el of [document.documentElement, document.body]) {
-      if (!el) continue
-      el.style[prop] = px
-      padded.add([el, prop])
+    if (!map.has(prop)) {
+      map.set(prop, {
+        val: el.style.getPropertyValue(prop),
+        prio: el.style.getPropertyPriority(prop),
+      })
     }
-    let n = 0
-    for (const el of document.querySelectorAll('div, main, section')) {
-      const o = getComputedStyle(el)[horizontal ? 'overflowX' : 'overflowY']
-      const overflows = horizontal ? el.scrollWidth > el.clientWidth + 10 : el.scrollHeight > el.clientHeight + 10
-      if (!(o === 'auto' || o === 'scroll' || o === 'hidden') || !overflows) continue
+    el.style.setProperty(prop, val, priority)
+  }
+
+  function clearPagePad() {
+    if (padDebounce) {
+      clearTimeout(padDebounce)
+      padDebounce = null
+    }
+    if (padObserver) {
       try {
-        el.style[prop] = px
-        padded.add([el, prop])
+        padObserver.disconnect()
       } catch {
         /* noop */
       }
-      if (++n >= 24) break
+      padObserver = null
+    }
+    for (const [el, map] of savedStyles) {
+      for (const [prop, prev] of map) {
+        try {
+          if (prev.val) el.style.setProperty(prop, prev.val, prev.prio)
+          else el.style.removeProperty(prop)
+        } catch {
+          /* gone */
+        }
+      }
+    }
+    savedStyles.clear()
+    lastPadEdge = ''
+    lastPadPx = 0
+    lastPadSpa = false
+    try {
+      const st = document.getElementById(RESERVE_STYLE_ID)
+      if (st) st.remove()
+      document.documentElement.removeAttribute('data-aither-dock-edge')
+      document.documentElement.style.removeProperty('--aither-dock-pad')
+    } catch {
+      /* noop */
+    }
+  }
+
+  function isOwnNode(el) {
+    if (!el) return true
+    if (OWN_ELS.has(el)) return true
+    if (el.id && (el.id.startsWith('aither-os-') || el.id.startsWith('awconnect-'))) return true
+    return false
+  }
+
+  function applyPagePad(incremental = false) {
+    const edge = dockHint.edge || 'bottom'
+    const prop = EDGE_PAD_PROP[edge] || 'paddingBottom'
+    const cssPadProp = prop.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())
+    const horizontal = edge === 'left' || edge === 'right'
+    const pad = core.pagePad(viewState())
+    if (!pad) {
+      clearPagePad()
+      return
+    }
+
+    const px = pad + 'px'
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const root = document.documentElement
+    const body = document.body
+
+    // Only reset tracked styles when the dock edge/size actually changed (never on
+    // incremental DOM mutation rescans — resetting on every mutation forces a 1-frame
+    // unpadded reflow that causes visible bottom twitching on active SPAs).
+    const needFullApply = !incremental || lastPadEdge !== edge || lastPadPx !== pad
+    let isViewportLockedSpa = lastPadSpa
+
+    if (needFullApply) {
+      clearPagePad()
+      lastPadEdge = edge
+      lastPadPx = pad
+
+      // 1. Reversible viewport-reserve stylesheet + CSS custom property for pages/SPAs.
+      try {
+        root.setAttribute('data-aither-dock-edge', edge)
+        root.style.setProperty('--aither-dock-pad', px)
+        const styleEl = document.createElement('style')
+        styleEl.id = RESERVE_STYLE_ID
+        styleEl.textContent = `html[data-aither-dock-edge="${edge}"] { scroll-padding-${edge}: ${px} !important; }`
+        ;(document.head || root).appendChild(styleEl)
+      } catch {
+        /* noop */
+      }
+
+      // 2. Detect full-viewport 100vh / overflow-hidden SPA shells (Antigravity, Discord, Gmail, Slack)
+      //    vs normal scrolling documents.
+      const rootCS = root ? getComputedStyle(root) : null
+      const bodyCS = body ? getComputedStyle(body) : null
+      isViewportLockedSpa =
+        !horizontal &&
+        !!body &&
+        ((bodyCS && (bodyCS.overflowY === 'hidden' || bodyCS.overflow === 'hidden')) ||
+          (rootCS && (rootCS.overflowY === 'hidden' || rootCS.overflow === 'hidden')) ||
+          (Math.abs(body.scrollHeight - vh) <= 12 && Math.abs(body.getBoundingClientRect().height - vh) <= 12))
+      lastPadSpa = isViewportLockedSpa
+
+      if (isViewportLockedSpa) {
+        // Clamp root + body height so 100%/100vh flex-column SPA shells shrink cleanly above the taskbar.
+        const hCalc = `calc(100vh - ${px})`
+        for (const el of [root, body]) {
+          if (!el) continue
+          setTrackedStyle(el, 'box-sizing', 'border-box', 'important')
+          setTrackedStyle(el, 'height', hCalc, 'important')
+          setTrackedStyle(el, 'max-height', hCalc, 'important')
+          if (edge === 'top') setTrackedStyle(el, 'margin-top', px, 'important')
+        }
+        // Also clamp direct SPA mount roots (e.g. #root, #app, #__next, [data-reactroot]) that hardcode 100vh/100dvh.
+        let clamped = 0
+        for (const child of body.children) {
+          if (isOwnNode(child)) continue
+          const r = child.getBoundingClientRect()
+          if (r.height >= vh - 12 && r.width >= vw * 0.5) {
+            setTrackedStyle(child, 'box-sizing', 'border-box', 'important')
+            setTrackedStyle(child, 'height', hCalc, 'important')
+            setTrackedStyle(child, 'max-height', hCalc, 'important')
+            if (++clamped >= 6) break
+          }
+        }
+      } else {
+        for (const el of [root, body]) {
+          if (!el) continue
+          setTrackedStyle(el, cssPadProp, px)
+        }
+      }
+    }
+
+    // Prune detached elements from savedStyles so SPA route swaps don't leak entries.
+    for (const el of savedStyles.keys()) {
+      if (el && el.isConnected === false) savedStyles.delete(el)
+    }
+
+    // 3. Pad internal scroll containers AND lift newly mounted position:fixed edge-anchored bars.
+    //    Skip already-tracked elements so incremental scans never double-lift or flash layout.
+    let paddedScrollers = 0
+    let liftedFixed = 0
+    const nodes = document.querySelectorAll('div, main, section, footer, header, nav, aside, form')
+    for (const el of nodes) {
+      if (isOwnNode(el) || savedStyles.has(el)) continue
+      const cs = getComputedStyle(el)
+
+      // 3a. Lift fixed edge-anchored bars (not full-screen backdrops).
+      if (cs.position === 'fixed' && liftedFixed < 24) {
+        const rect = el.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) {
+          const isBackdrop = rect.width >= vw - 8 && rect.height >= vh - 8
+          if (!isBackdrop) {
+            if (edge === 'bottom' && rect.bottom >= vh - pad - 4 && rect.top > vh * 0.35 && rect.height < vh * 0.6) {
+              const curBot = parseFloat(cs.bottom)
+              if (Number.isFinite(curBot)) {
+                setTrackedStyle(el, 'bottom', Math.round(curBot + pad) + 'px', 'important')
+                liftedFixed++
+              } else {
+                setTrackedStyle(el, 'margin-bottom', px, 'important')
+                liftedFixed++
+              }
+            } else if (edge === 'top' && rect.top <= pad + 4 && rect.bottom < vh * 0.6) {
+              const curTop = parseFloat(cs.top)
+              if (Number.isFinite(curTop)) {
+                setTrackedStyle(el, 'top', Math.round(curTop + pad) + 'px', 'important')
+                liftedFixed++
+              }
+            } else if (edge === 'left' && rect.left <= pad + 4 && rect.right < vw * 0.6) {
+              const curLeft = parseFloat(cs.left)
+              if (Number.isFinite(curLeft)) {
+                setTrackedStyle(el, 'left', Math.round(curLeft + pad) + 'px', 'important')
+                liftedFixed++
+              }
+            } else if (edge === 'right' && rect.right >= vw - pad - 4 && rect.left > vw * 0.4) {
+              const curRight = parseFloat(cs.right)
+              if (Number.isFinite(curRight)) {
+                setTrackedStyle(el, 'right', Math.round(curRight + pad) + 'px', 'important')
+                liftedFixed++
+              }
+            }
+          }
+        }
+        continue
+      }
+
+      // 3b. Clamp inner 100vh wrappers inside SPAs & pad overflowing scroll containers.
+      if (!horizontal && isViewportLockedSpa && paddedScrollers < 24) {
+        const rect = el.getBoundingClientRect()
+        if (rect.height >= vh - 8 && rect.top <= 4 && (cs.overflowY === 'hidden' || cs.display === 'flex' || cs.display === 'grid')) {
+          setTrackedStyle(el, 'max-height', `calc(100vh - ${px})`, 'important')
+        }
+      }
+      if (!isViewportLockedSpa && paddedScrollers < 24) {
+        const o = cs[horizontal ? 'overflowX' : 'overflowY']
+        const overflows = horizontal ? el.scrollWidth > el.clientWidth + 10 : el.scrollHeight > el.clientHeight + 10
+        if ((o === 'auto' || o === 'scroll') && overflows) {
+          setTrackedStyle(el, cssPadProp, px)
+          paddedScrollers++
+        }
+      }
+    }
+
+    // 4. Keep SPA route transitions / newly mounted bottom composers lifted automatically,
+    //    without ever clearing/re-flashing existing padded elements.
+    if (!padObserver) {
+      const MO = typeof window !== 'undefined' ? window.MutationObserver : undefined
+      if (body && typeof MO === 'function') {
+        padObserver = new MO((mutations) => {
+          if (torn || padDebounce) return
+          let hasNewElement = false
+          for (const m of mutations) {
+            if (isOwnNode(m.target)) continue
+            for (const n of m.addedNodes) {
+              if (n && n.nodeType === 1 && !isOwnNode(n)) {
+                hasNewElement = true
+                break
+              }
+            }
+            if (hasNewElement) break
+          }
+          if (!hasNewElement) return
+          padDebounce = setTimeout(() => {
+            padDebounce = null
+            if (!torn && core.pagePad(viewState()) > 0) applyPagePad(true)
+          }, 350)
+        })
+        try {
+          padObserver.observe(body, { childList: true, subtree: true })
+        } catch {
+          /* noop */
+        }
+      }
     }
   }
 
@@ -465,7 +685,7 @@
     closeBtn.style.display = ready && !minimized ? 'block' : 'none'
     restoreBtn.style.display = ready && minimized ? 'block' : 'none'
     placeControls()
-    applyPagePad()
+    applyPagePad(true)
   }
 
   minBtn.addEventListener('click', () => {
@@ -751,14 +971,30 @@
     }, 3000)
   }
 
-  startReadyTimeout()
-
-  function mount() {
+  function mountNow() {
     if (torn) return
+    startReadyTimeout()
     ;(document.body || document.documentElement).appendChild(host)
     for (const el of [hint, minBtn, closeBtn, restoreBtn]) document.documentElement.appendChild(el)
     renderMode()
     showHint('AitherOS overlay (Alt+` to interact)', 8000)
+  }
+
+  function mount() {
+    if (torn) return
+    // Auto-hide by default when a native OS-level Aither taskbar is already active
+    // (eliminates duplicate bottom taskbars & clip-path visual stuttering over pages).
+    // If the user explicitly toggled/summoned it, allow mounting; otherwise skip cleanly.
+    relayToSW('os-taskbar-check', null, (res) => {
+      if (torn) return
+      if (res && res.present === true) {
+        torn = true
+        window.__aitherOverlay = false
+        window.__aitherOverlayLive = false
+        return
+      }
+      mountNow()
+    })
   }
   if (document.body) mount()
   else document.addEventListener('DOMContentLoaded', mount, { once: true })

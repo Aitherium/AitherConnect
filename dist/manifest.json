@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "awconnect",
-  "short_name": "awconnect",
-  "version": "4.3.4",
-  "description": "Aitherium in your browser: chat with your workspace agents or your local awdk daemon, with the current page as context.",
+  "name": "awcopilot",
+  "short_name": "awcopilot",
+  "version": "5.2.0",
+  "description": "awcopilot for your browser: chat with Aither agents, crystallize tabs, stage Hearth forms, or link your local awdk daemon.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1nYgDeFNA9hVNX3QKgD2ywLAhmdSQ+z+ALzYV1wM/l4QGIjKtK3a8jugp5b6Wa3ub6uhwZNxhSDwtROjDCMpfZCjM9UNN1UwP/DaC09a74vPyzx0zMK5BNM/EJn2+v6684cu8mkyvZ3qZ0V7mgd5gzp3w9RcDNlkLfYl5ZudH8RkkrjLUoGltXa+VMKbIzdHvlV2CHbB5B7gxXO8a1E6SqmOKbUinjuq7Mc6cLZBnss8pha53IfFQuzU+vD7YIIbYNPrtcMz2FqoDidi1AdSL6pkJ5cNf7aAKQhkD0qqryNUus3ZgnZy2orCAW8Mo/JzLTNzv5/fGtcGSCM+tpDfaQIDAQAB",
   "minimum_chrome_version": "116",
   "icons": {
@@ -12,7 +12,7 @@
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "Open awconnect",
+    "default_title": "Open awcopilot",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png"
@@ -31,13 +31,13 @@
       "suggested_key": {
         "default": "Alt+Shift+A"
       },
-      "description": "Open the awconnect side panel"
+      "description": "Open the awcopilot side panel"
     },
     "send-selection": {
       "suggested_key": {
         "default": "Alt+A"
       },
-      "description": "Send the selected text to awconnect Chat"
+      "description": "Send the selected text to awcopilot Chat"
     },
     "aither-assist": {
       "suggested_key": {
@@ -80,7 +80,8 @@
     "contextMenus",
     "alarms",
     "notifications",
-    "hid"
+    "hid",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "https://www.aitherium.com/*",
