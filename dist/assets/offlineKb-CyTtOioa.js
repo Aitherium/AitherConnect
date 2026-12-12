@@ -1,4 +1,4 @@
-import"./providers-D4MUevwM.js";function N(t){return t.replace(/\r\n?/g,`
+import"./providers-DHfAPogq.js";function N(t){return t.replace(/\r\n?/g,`
 `).replace(/[ \t]+\n/g,`
 `).replace(/\n{3,}/g,`
 
