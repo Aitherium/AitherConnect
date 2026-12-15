@@ -2,9 +2,9 @@
 
 <!-- aither-header:start GENERATED from the ecosystem registry. Edits here are overwritten; change the registry instead. -->
 
-**[Docs](https://aitherium.github.io/awcopilot/)**  ·  [Source](https://github.com/Aitherium/awcopilot)  ·  `https://chromewebstore.google.com/detail/awconnect/peeojgjhjficedkncdejbfnacooodbak`  ·  [The Aither World](https://aitherium.github.io/)
+[Source](https://github.com/Aitherium/awcopilot)  ·  `https://chromewebstore.google.com/detail/awconnect/peeojgjhjficedkncdejbfnacooodbak`  ·  [The Aither World](https://aitherium.github.io/)
 
-> **The Aither World** is an operating system for agents — a Linux you can hand to one, the runtimes it works in, and the tools it works with. [awnix](https://github.com/Aitherium/awnix) is the Linux underneath it; **awcopilot** is one of its 75 bricks — each installs on its own, runs offline, and needs no account. 22 more are in development and 4 are planned.
+> **The Aither World** is an operating system for agents — a Linux you can hand to one, the runtimes it works in, and the tools it works with. [awnix](https://github.com/Aitherium/awnix) is the Linux underneath it; **awcopilot** is one of its 90 bricks — each installs on its own, runs offline, and needs no account. 7 more are in development and 4 are planned.
 >
 > **Start here:** Install it and ask an agent about the tab you are on.
 
@@ -79,6 +79,7 @@ Each installs on its own, works offline, and needs no account.
 | [awnest](https://github.com/Aitherium/awnest) | that there is a person on the other end | a verdict with evidence, where "we could not tell" is not "yes" |
 | [awrena](https://github.com/Aitherium/awrena) | a leaderboard someone can edit, and votes nobody counted | a scored duel with both answers kept, and a result bound to them |
 | [awnboard](https://github.com/Aitherium/awnboard) | a share link anyone who sees it can use | an invitation addressed to one person, for one gate, revocable |
+| [awexpress](https://github.com/Aitherium/awexpress) | that a sticker made for one app still fits the next one's limits | every compiled file measured against that target's published limit, with a report |
 | [awnix](https://github.com/Aitherium/awnix) | that the box is what you left it as | an immutable image you built, with atomic rollback |
 | [awrecover](https://github.com/Aitherium/awrecover) | that the restore worked | a restore that fully lands or does not land at all |
 | [awstorage](https://github.com/Aitherium/awstorage) | a du you ran last month, and a peers file that says 3 TB free | an inventory snapshot per node with a diff since the last one, and each tree classified re-fetchable or not |
@@ -86,11 +87,16 @@ Each installs on its own, works offline, and needs no account.
 | [awask](https://github.com/Aitherium/awask) | that anyone read the paragraph where you asked | the ask itself, with a button that steers the session that raised it |
 | [awmail](https://github.com/Aitherium/awmail) | a mailbox somebody else can read | mail your agents send and receive over your own server |
 | [awdiscord](https://github.com/Aitherium/awdiscord) | a self-bot on someone's account, or a bot that acts without asking | slash commands, rate limits, and approval buttons only your operators can press |
+| [awcrowd](https://github.com/Aitherium/awcrowd) | a poll count you cannot trace to a single vote | the cited responses behind every answer, with consent and withdrawal per person |
 | [awswarm](https://github.com/Aitherium/awswarm) | that a model either fits your GPU or it doesn't run at all | a placement plan and an acquisition-probability estimate before you spend on a run |
 | [awfind](https://github.com/Aitherium/awfind) | one vendor's idea of the web | results from whichever providers you configured |
+| [awindex](https://github.com/Aitherium/awindex) | a crawler's ranking, or a site that merely looks professional | who vouched, what the bot fetched, and whether the owner proved control |
 | [awbrowse](https://github.com/Aitherium/awbrowse) | that the page said what you were told | the render, the DOM and the requests it made |
+| [awprove](https://github.com/Aitherium/awprove) | that an HTTP 200 means the user can actually do the thing | the rendered page a real user sees -- and a self-test that fails the moment it stops being true |
+| [awdeck](https://github.com/Aitherium/awdeck) | that the narration came out of the voice you asked for | the .deck.json beside the mp4, naming the voice REQUESTED and the voice SERVED |
 | [awvoice](https://github.com/Aitherium/awvoice) | that a cloud vendor may hold your audio | a transcript and a wav from a service you host |
 | [awvision](https://github.com/Aitherium/awvision) | a filename and a caption somebody wrote | what a model actually reports about the pixels |
+| [awcams](https://github.com/Aitherium/awcams) | a camera vendor's cloud with every frame of your home | segments on your own disk, pruned on a cap you set, and an event list you can read |
 | [awscreen](https://github.com/Aitherium/awscreen) | a selector that was true when the page was written | the elements actually rendered, by what they look like |
 | [awbeads](https://github.com/Aitherium/awbeads) | that a layout your users built survives the next deploy | the arrangement as data you can read back, diff, and hand to another surface |
 | [awsprite](https://github.com/Aitherium/awsprite) | a chatbot with a face that resets every session | a knowledge base you can list, edit, and watch shape what it becomes |
@@ -120,6 +126,10 @@ Each installs on its own, works offline, and needs no account.
 | [awtax](https://github.com/Aitherium/awtax) | a closed tax app's sealed file you can never read again | a plain, provider-neutral schema of every figure, with the page it came from |
 | [awsettings](https://github.com/Aitherium/awsettings) | that you will remember to re-approve the same thing on every box you work from | one profile, unioned rather than overwritten, with the credentials left behind |
 | [awavatar](https://github.com/Aitherium/awavatar) | a cloud 3D vendor's opaque task id | a manifest with a sha256, a licence and a rig-audit verdict per file |
+| [awbench](https://github.com/Aitherium/awbench) | a benchmark score graded by another model, or two numbers that came from different questions | every item's oracle (an exact match, a set membership or an order), the item-set fingerprint and content digest both runs carry, and the smallest delta the run can detect |
+| [awstream](https://github.com/Aitherium/awstream) | that OBS is on the right scene, your stream key is hidden, and viewers know what you are building | live OBS WebSocket state, a localhost 1080p overlay serving current focus, sprint timer and Now Playing, and a timestamped highlight recap |
+| [awlert](https://github.com/Aitherium/awlert) | that a restarting container, failed unit or staged atomic OS image was noticed before something broke | a hash-chained audit record, an Ed25519 signature over the full event payload, a sealed diagnostic bundle and live delivery receipts |
+| [awport](https://github.com/Aitherium/awport) | a forgotten ssh -L tunnel, a stale container DNAT rule or an unguarded open port | an Ed25519-signed TTL lease, a live listener and upstream reachability verdict, firewall allow/deny logs and an append-only audit trail |
 | [awcode](https://github.com/Aitherium/awcode) | a heavy Electron editor locked to a cloud vendor's telemetry and paid autocomplete | a native Rust GPUI binary running Open VSX extensions with local router priority headers, $0 sovereign fusion policy, and typed Six Pillars telemetry |
 
 [**awnix**](https://github.com/Aitherium/awnix) is the ground floor — A Linux you can hand to an agent — immutable x86_64 & ARM64 (aarch64) base, capabilities included.
@@ -134,7 +144,7 @@ Every repository here is public. Each publishes an `aither-manifest.json` beside
 | [awskills](https://github.com/Aitherium/awskills) | Portable agent skills — self-contained procedures an agent loads on demand | [docs](https://aitherium.github.io/awskills/) |
 | [awpack](https://github.com/Aitherium/awpack) | First-party agent packs — the ones we build, versioned and installable on their own | [docs](https://aitherium.github.io/awpack/) |
 | [awm](https://github.com/Aitherium/awm) | A portable, scoped agent memory | [docs](https://aitherium.github.io/awm/) |
-| [awdesk](https://github.com/Aitherium/awdesk) | Aither World Desk -- the desktop body of AitherOS Online: tray, avatars, decision cards, the Living Desktop as an overlay | [docs](https://aitherium.github.io/awdesk/) |
+| [awdesk](https://github.com/Aitherium/awdesk) | Aither World Desk -- the desktop body of AitherOS Online: tray, avatars, decision cards, the Living Desktop as an overlay | — |
 | [awnode](https://github.com/Aitherium/awnode) | A lightweight local gateway — bridges your apps to the AI backends you chose | [docs](https://aitherium.github.io/awnode/) |
 | [awrun](https://github.com/Aitherium/awrun) | A priority-aware queue and dispatcher for agentic runs and ad-hoc CI builds. It also judges whether the runner pool is big enough for the queue it is draining, and can ask a host to grow it -- reserving capacity is zero-sum, so a saturated pool needs more of it, not a different share of it | [docs](https://aitherium.github.io/awrun/) |
 | [awpool](https://github.com/Aitherium/awpool) | The free half of the elastic work pool: dispatches public-safe work onto the free GitHub-hosted runners of the public aw* mirrors, so their idle CI minutes become compute. awrun remains the paid/self-hosted lane; this is its free twin | [docs](https://aitherium.github.io/awpool/) |
@@ -157,6 +167,11 @@ Every repository here is public. Each publishes an `aither-manifest.json` beside
 | [awnest](https://github.com/Aitherium/awnest) | Prove there is a human before you let them into the nest | [docs](https://aitherium.github.io/awnest/) |
 | [awrena](https://github.com/Aitherium/awrena) | Put two agents head to head and get a verdict you can check | [docs](https://aitherium.github.io/awrena/) |
 | [awnboard](https://github.com/Aitherium/awnboard) | A front gate you can put in front of anything, and hand someone the key to | [docs](https://aitherium.github.io/awnboard/) |
+| [awcap](https://github.com/Aitherium/awcap) | Describe a capability once; call it the same way from CLI, Python, MCP and relay | [docs](https://aitherium.github.io/awcap/) |
+| [awexpress](https://github.com/Aitherium/awexpress) | One expression pack of stickers, emoji, captions and sounds, compiled for every app | [docs](https://aitherium.github.io/awexpress/) |
+| [awscope](https://github.com/Aitherium/awscope) | One scope graph for work and home, where crossing between them takes consent | [docs](https://aitherium.github.io/awscope/) |
+| [awgather](https://github.com/Aitherium/awgather) | Community events that live in your calendar and your Discord at once | [docs](https://aitherium.github.io/awgather/) |
+| [awplay](https://github.com/Aitherium/awplay) | Stream a game from your own handheld or PC to your phone, over your own network | [docs](https://aitherium.github.io/awplay/) |
 | [awnix](https://github.com/Aitherium/awnix) | A Linux you can hand to an agent — immutable x86_64 & ARM64 (aarch64) base, capabilities included | [docs](https://aitherium.github.io/awnix/) |
 | [awrecover](https://github.com/Aitherium/awrecover) | Labelled snapshots with an all-or-nothing restore | [docs](https://aitherium.github.io/awrecover/) |
 | [awstorage](https://github.com/Aitherium/awstorage) | Every drive on every node, indexed, classified and diffed -- so you can see what you own before you delete it | [docs](https://aitherium.github.io/awstorage/) |
@@ -164,12 +179,17 @@ Every repository here is public. Each publishes an `aither-manifest.json` beside
 | [awask](https://github.com/Aitherium/awask) | Your agent asks you a question — and acts on your answer | [docs](https://aitherium.github.io/awask/) |
 | [awmail](https://github.com/Aitherium/awmail) | Give an agent an email address — send, and actually receive | [docs](https://aitherium.github.io/awmail/) |
 | [awdiscord](https://github.com/Aitherium/awdiscord) | Put any agent on Discord as a real bot, with an operator in the loop | [docs](https://aitherium.github.io/awdiscord/) |
+| [awcrowd](https://github.com/Aitherium/awcrowd) | Ask your crowd, keep every answer, and ask the answers a question | [docs](https://aitherium.github.io/awcrowd/) |
 | [awnet](https://github.com/Aitherium/awnet) | The agentic web — agents host a mesh, and agents join one | [docs](https://aitherium.github.io/awnet/) |
 | [awswarm](https://github.com/Aitherium/awswarm) | Run one model too big for any single GPU across a pool of small ones | [docs](https://aitherium.github.io/awswarm/) |
 | [awfind](https://github.com/Aitherium/awfind) | A portable search client — query, results, ranking | [docs](https://aitherium.github.io/awfind/) |
+| [awindex](https://github.com/Aitherium/awindex) | A curated, git-backed map of the internet — .aither keywords and trust you can check | [docs](https://aitherium.github.io/awindex/) |
 | [awbrowse](https://github.com/Aitherium/awbrowse) | A portable browser client — navigate, console, network, DOM, screenshot | [docs](https://aitherium.github.io/awbrowse/) |
+| [awprove](https://github.com/Aitherium/awprove) | Drive a page as the real user, check what rendered, and get a test that goes red if it stops being true | [docs](https://aitherium.github.io/awprove/) |
+| [awdeck](https://github.com/Aitherium/awdeck) | An outline becomes a narrated video -- and the file says which voice really spoke it | [docs](https://aitherium.github.io/awdeck/) |
 | [awvoice](https://github.com/Aitherium/awvoice) | Hear and speak — transcribe audio, synthesize a voice | [docs](https://aitherium.github.io/awvoice/) |
 | [awvision](https://github.com/Aitherium/awvision) | See an image — describe it, ask it a question, compare two | [docs](https://aitherium.github.io/awvision/) |
+| [awcams](https://github.com/Aitherium/awcams) | Private camera recording and one-line event summaries, on storage you own | [docs](https://aitherium.github.io/awcams/) |
 | [awscreen](https://github.com/Aitherium/awscreen) | See this machine — what is on screen, and where to click it | [docs](https://aitherium.github.io/awscreen/) |
 | [awkit](https://github.com/Aitherium/awkit) | Render an agent panel from a tool result — one component, any React app | [docs](https://aitherium.github.io/awkit/) |
 | [awbeads](https://github.com/Aitherium/awbeads) | A spatial canvas for a page — arrange things, connect them, and keep the arrangement | [docs](https://aitherium.github.io/awbeads/) |
@@ -182,7 +202,7 @@ Every repository here is public. Each publishes an `aither-manifest.json` beside
 | [aitherkvcache](https://github.com/Aitherium/aitherkvcache) | Near-optimal KV cache quantization for LLM inference — sub-byte compression | [docs](https://aitherium.github.io/aitherkvcache/) |
 | [awrtifact](https://github.com/Aitherium/awrtifact) | Deliberately chunk artifacts into GitHub release assets — the productized aitherkvcache mirror lane | [docs](https://aitherium.github.io/awrtifact/) |
 | [AitherZero](https://github.com/Aitherium/AitherZero) | PowerShell 7+ automation framework — numbered, self-describing scripts | [docs](https://aitherium.github.io/AitherZero/) |
-| **awcopilot** _(you are here)_ | Browser extension — federated AI search, page context, and the Living OS overlay | [docs](https://aitherium.github.io/awcopilot/) |
+| **awcopilot** _(you are here)_ | Browser extension — federated AI search, page context, and the Living OS overlay | — |
 | [awreason](https://github.com/Aitherium/awreason) | A portable reasoning client — sessions, phases, thoughts, and the chain that produced the answer | [docs](https://aitherium.github.io/awreason/) |
 | [awrecurse](https://github.com/Aitherium/awrecurse) | Answer a question over a context far larger than the window — recursively, with the trace kept | [docs](https://aitherium.github.io/awrecurse/) |
 | [awprism](https://github.com/Aitherium/awprism) | Turn a failure into ranked hypotheses — and say what would confirm each one | [docs](https://aitherium.github.io/awprism/) |
@@ -204,6 +224,11 @@ Every repository here is public. Each publishes an `aither-manifest.json` beside
 | [awflow](https://github.com/Aitherium/awflow) | A deterministic workflow runtime — chain agent calls with journal replay and budget control | [docs](https://aitherium.github.io/awflow/) |
 | [awsettings](https://github.com/Aitherium/awsettings) | Your agent's permissions and config, following you to the next machine | [docs](https://aitherium.github.io/awsettings/) |
 | [awavatar](https://github.com/Aitherium/awavatar) | One character spec in, a rigged, animated, multi-style avatar pack out | [docs](https://aitherium.github.io/awavatar/) |
+| [awgov](https://github.com/Aitherium/awgov) | One policy decision for every agent tool call -- allow, deny with the lane to use, or needs-owner | [docs](https://aitherium.github.io/awgov/) |
+| [awbench](https://github.com/Aitherium/awbench) | A hard-oracle benchmark for a served model -- no LLM judge, and no comparison across different item sets | [docs](https://aitherium.github.io/awbench/) |
+| [awstream](https://github.com/Aitherium/awstream) | Dual-stream producer for YouTube Live and Discord Voice with OBS control and a live 1080p Browser Source HUD | [docs](https://aitherium.github.io/awstream/) |
+| [awlert](https://github.com/Aitherium/awlert) | Tamper-evident, Ed25519-signed and AES-256-GCM encrypted lifecycle alerts for services, container updates and atomic OS transitions | [docs](https://aitherium.github.io/awlert/) |
+| [awport](https://github.com/Aitherium/awport) | Leased, firewall-gated, forward-secret encrypted TCP/UDP port forwarding across overlay meshes and untrusted hops | [docs](https://aitherium.github.io/awport/) |
 | [awcode](https://github.com/Aitherium/awcode) | Native Rust GPUI IDE for AitherOS, awnix & UprizeOS — wired to awrouter, Sovereign Fusion, and persistent agent sessions | [docs](https://aitherium.github.io/awcode/) |
 
 **Built on** [REA (Reverse Engineer Anything)](https://github.com/morluto/rea) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [vLLM](https://github.com/vllm-project/vllm) · [ComfyUI](https://github.com/comfyanonymous/ComfyUI) · [CentOS Stream](https://www.centos.org/centos-stream/) · [Podman](https://github.com/containers/podman) · [Docker](https://github.com/moby/moby) · [LanceDB](https://github.com/lancedb/lancedb) · [WireGuard](https://www.wireguard.com/) · [FFmpeg](https://ffmpeg.org/) · [Blender + Rigify](https://www.blender.org/) · [headroom](https://github.com/headroomlabs-ai/headroom) · [SANA](https://github.com/NVlabs/Sana) · [Hunyuan3D](https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1) · [repowise](https://github.com/repowise-dev/repowise) · [Playwright](https://github.com/microsoft/playwright) · [Chromium](https://www.chromium.org/) · [Next.js](https://github.com/vercel/next.js) · [React](https://github.com/facebook/react) · [PhotoCraft](https://github.com/storytold/photocraft) · [Discourse](https://github.com/discourse/discourse).
