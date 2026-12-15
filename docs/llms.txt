@@ -24,4 +24,6 @@ Install it and ask an agent about the tab you are on.
 - Docs: https://aitherium.github.io/awcopilot/
 - Manifest (keys + the one-line adoption story): https://aitherium.github.io/awcopilot/aither-manifest.json
 
+This repository is mirrored from the AitherOS monorepo by `.github/workflows/sync-connect.yml`; hand edits made here are overwritten on the next sync — change the source instead.
+
 Everything Aitherium, in one file for agents: https://aitherium.com/llms.txt
