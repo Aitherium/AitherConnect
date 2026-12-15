@@ -1,4 +1,4 @@
-# AitherConnect
+# awcopilot
 
 > Browser extension — federated AI search, page context, and the Living OS overlay.
 
@@ -20,10 +20,8 @@ Install it and ask an agent about the tab you are on.
 
 ## Where it lives
 
-- Repo: https://github.com/Aitherium/AitherConnect
-- Docs: https://aitherium.github.io/AitherConnect/
-- Manifest (keys + the one-line adoption story): https://aitherium.github.io/AitherConnect/aither-manifest.json
-
-This repository is mirrored from the AitherOS monorepo by `.github/workflows/sync-connect.yml`; hand edits made here are overwritten on the next sync — change the source instead.
+- Repo: https://github.com/Aitherium/awcopilot
+- Docs: https://aitherium.github.io/awcopilot/
+- Manifest (keys + the one-line adoption story): https://aitherium.github.io/awcopilot/aither-manifest.json
 
 Everything Aitherium, in one file for agents: https://aitherium.com/llms.txt

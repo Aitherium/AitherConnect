@@ -1,9 +1,9 @@
 {
   "schemaVersion": "1",
-  "name": "AitherConnect",
+  "name": "awcopilot",
   "description": "Browser extension — federated AI search, page context, and the Living OS overlay.",
-  "url": "https://aitherium.github.io/AitherConnect/",
-  "repository": "https://github.com/Aitherium/AitherConnect",
+  "url": "https://aitherium.github.io/awcopilot/",
+  "repository": "https://github.com/Aitherium/awcopilot",
   "kind": "tool",
   "status": "public",
   "adopt": "Install it and ask an agent about the tab you are on.",
@@ -14,11 +14,11 @@
   "metrics": {
     "files": {
       "value": 11,
-      "as_of": "2026-11-23T17:09:40Z"
+      "as_of": "2026-12-14T15:22:17-08:00"
     },
     "tests": {
       "value": 0,
-      "as_of": "2026-11-23T17:09:40Z"
+      "as_of": "2026-12-14T15:22:17-08:00"
     }
   }
 }
