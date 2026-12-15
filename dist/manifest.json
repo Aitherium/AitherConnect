@@ -83,6 +83,9 @@
     "hid",
     "nativeMessaging"
   ],
+  "optional_permissions": [
+    "cookies"
+  ],
   "host_permissions": [
     "https://www.aitherium.com/*",
     "https://api.aitherium.com/*",
